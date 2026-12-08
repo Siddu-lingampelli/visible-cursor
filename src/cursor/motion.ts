@@ -84,10 +84,10 @@ export function computeFittsDurationMs(
   }
 
   const width = Math.max(14, targetWidth);
-  const fitts = 135 + 82 * Math.log2(dist / width + 1) + dist * 0.12;
-  const clamped = Math.max(150, Math.min(760, fitts));
+  const fitts = 95 + 62 * Math.log2(dist / width + 1) + dist * 0.08;
+  const clamped = Math.max(115, Math.min(480, fitts));
   const jittered = clamped * (0.9 + prng() * 0.2);
-  return Math.max(60, Math.round(jittered / speed));
+  return Math.max(55, Math.round(jittered / speed));
 }
 
 function cubicBezier(p0: number, p1: number, p2: number, p3: number, t: number): number {
@@ -219,7 +219,7 @@ export function generateHumanScrollSteps(
   const dominant = Math.max(Math.abs(totalDeltaY), Math.abs(totalDeltaX));
   if (dominant === 0) return [];
 
-  const tickCount = Math.max(5, Math.min(26, Math.round(dominant / 38)));
+  const tickCount = Math.max(5, Math.min(18, Math.round(dominant / 48)));
   const weights: number[] = [];
   let sumWeights = 0;
 
@@ -248,7 +248,7 @@ export function generateHumanScrollSteps(
     steps.push({
       deltaX: stepX,
       deltaY: stepY,
-      delayMs: isLast ? 0 : Math.max(8, Math.round((18 + prng() * 14) / clampedSpeed)),
+      delayMs: isLast ? 0 : Math.max(6, Math.round((11 + prng() * 8) / clampedSpeed)),
     });
   }
 

@@ -172,19 +172,20 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     {
       title: 'Human Web or Page Search',
       description:
-        'Locates the search bar (or opens Google/DuckDuckGo/Bing/YouTube), glides the cursor there, clicks, types the query character-by-character, and submits.',
+        'Opens an optional site URL (or search engine), locates the search bar, glides the cursor there, clicks, types the query character-by-character, and submits.',
       inputSchema: {
         query: z.string().describe('Search query text'),
+        url: z.string().optional().describe('Optional base URL to open first before searching on that site'),
         engine: z.enum(['current', 'google', 'duckduckgo', 'bing', 'youtube']).optional(),
         submit: z.boolean().optional(),
         speed: speedField,
         session: sessionField,
       },
     },
-    async ({ query, engine, submit, speed, session }) => {
+    async ({ query, url, engine, submit, speed, session }) => {
       const res = await getClient(session).call<{ query: string; url: string; title: string }>(
         'search',
-        { query, engine: engine ?? 'current', submit: submit !== false, speed },
+        { query, url, engine: engine ?? 'current', submit: submit !== false, speed },
         config.daemonOptions
       );
       return textResult(`Searched ${JSON.stringify(res.query)} -> ${res.url} (${res.title})`);

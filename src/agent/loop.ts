@@ -165,11 +165,16 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'browser_search',
-    description: 'Find the search bar (or open a search engine), click it visibly, type query, and submit.',
+    description:
+      'Opens an optional site URL (or engine) if given, locates the search bar on the page, visibly glides the cursor to it, clicks, types the query text, and submits.',
     parameters: {
       type: 'object',
       properties: {
-        query: { type: 'string' },
+        query: { type: 'string', description: 'Plain text search query (never a URL)' },
+        url: {
+          type: 'string',
+          description: 'Optional base site URL to open before searching (e.g. "https://www.amazon.in")',
+        },
         engine: { type: 'string', enum: ['current', 'google', 'duckduckgo', 'bing', 'youtube'] },
       },
       required: ['query'],
@@ -303,10 +308,12 @@ const SYSTEM_PROMPT = `You are controlling a visible Chrome/Chromium browser wit
 Every click, type, search, and scroll moves the visible cursor and interacts like a real person on screen.
 
 Rules:
-- Prefer clicking using the exact @eN ref from the latest accessibility snapshot.
-- Use browser_search when you want to search on Google, DuckDuckGo, Bing, YouTube, or the current site's search bar.
-- Use browser_scroll when the element you expect might be further down the page.
-- Observe the updated snapshot after every step and stop by calling finish_task as soon as the goal is achieved.`;
+- NEVER invent, guess, or navigate directly to made-up sub-URLs (such as "https://amazon.in/mech" or "https://site.com/search/..."). Always interact with the real page using the visible cursor!
+- To open a site and search inside its search bar (like Amazon, YouTube, Wikipedia), call browser_search with both "url" (base homepage like "https://www.amazon.in") and "query" (plain search keywords like "mechanical keyboard"). Do NOT pass a URL into "query".
+- Snapshot elements (@e1, @e2, ...) are ordered from top to bottom of the page (search bar first, main content results next, footer last).
+- Prefer clicking using the exact @eN ref from the latest snapshot. When asked for the 2nd or 3rd product/result, carefully count the distinct product/result links (skipping ads/nav buttons) and click the matching @eN ref.
+- Use browser_scroll when the desired link or section is further down the page, then inspect the updated snapshot.
+- Stop by calling finish_task as soon as the goal is achieved.`;
 
 async function fetchLlmWithRetry(
   url: string,
@@ -577,7 +584,12 @@ export async function runAgentTask(
           case 'browser_search': {
             const res = await transport.callAction<{ query: string; url: string; title: string }>(
               'search',
-              { query: tc.args.query, engine: tc.args.engine ?? 'current', ...speedArg }
+              {
+                query: tc.args.query,
+                engine: tc.args.engine ?? 'current',
+                ...(tc.args.url ? { url: tc.args.url } : {}),
+                ...speedArg,
+              }
             );
             finalUrl = res.url;
             resultText = `Searched "${res.query}" -> ${res.url} (${res.title})`;

@@ -426,11 +426,12 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     }
     case 'search': {
       const query = positionals.join(' ');
-      if (!query) throw new Error('Usage: cursor-browser search <query> [--engine google|duckduckgo|bing|youtube|current]');
+      if (!query) throw new Error('Usage: cursor-browser search <query> [--url https://site] [--engine google|duckduckgo|bing|youtube|current]');
       const res = await daemon.call<{ query: string; url: string; title: string }>(
         'search',
         {
           query,
+          url: typeof flags.url === 'string' ? flags.url : undefined,
           engine: typeof flags.engine === 'string' ? flags.engine : 'current',
           submit: !flags['no-submit'],
           speed,

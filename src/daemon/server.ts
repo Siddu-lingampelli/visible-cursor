@@ -124,6 +124,7 @@ async function dispatchAction(
     case 'search':
       return await controller.search(String(args.query ?? ''), {
         engine: (args.engine as SearchEngine) ?? 'current',
+        url: args.url ? String(args.url) : undefined,
         submit: args.submit !== false,
         speed,
       });

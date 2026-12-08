@@ -20,6 +20,8 @@ export interface SnapshotElement {
   value?: string;
   description?: string;
   backendDOMNodeId: number;
+  domRefKey?: string;
+  rect?: Rect;
   frameSessionId?: string;
   frameIndex?: number;
   focused?: boolean;

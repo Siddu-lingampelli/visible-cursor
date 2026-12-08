@@ -237,13 +237,13 @@ export async function typeHumanText(
     }
 
     if (i < text.length - 1) {
-      let delay = 26 + prng() * 44; // ~26-70ms natural burst
+      let delay = 16 + prng() * 24; // ~16-40ms crisp human burst
       if (ch === ' ' || /[.,!?@/:;-]/.test(ch)) {
-        delay += 22 + prng() * 45;
-      } else if (prng() < 0.08) {
-        delay += 45 + prng() * 65; // occasional micro-hesitation
+        delay += 12 + prng() * 22;
+      } else if (prng() < 0.06) {
+        delay += 25 + prng() * 35; // occasional micro-hesitation
       }
-      await sleep(Math.max(8, Math.round(delay / speed)));
+      await sleep(Math.max(6, Math.round(delay / speed)));
     }
   }
 }

@@ -624,7 +624,7 @@ export class HumanBrowserController {
 
       const onLoad = (_p: unknown, sid?: string) => {
         if (sid === sessionId) {
-          setTimeout(done, 140);
+          setTimeout(done, 90);
         }
       };
 
@@ -632,7 +632,7 @@ export class HumanBrowserController {
       cdp.on('Page.loadEventFired', onLoad);
     });
 
-    const deadline = Date.now() + 2200;
+    const deadline = Date.now() + 1800;
     while (Date.now() < deadline) {
       try {
         const res = await cdp.send<{ result?: { value?: string } }>(
@@ -646,16 +646,16 @@ export class HumanBrowserController {
       } catch {
         // transient
       }
-      await sleep(70);
+      await sleep(60);
     }
 
     // Wait briefly for short-lived initial XHR/fetch requests to settle (ignoring long-polling)
-    const netDeadline = Date.now() + 900;
+    const netDeadline = Date.now() + 450;
     while (Date.now() < netDeadline) {
       const now = Date.now();
       const activeRecent = Array.from(this.pendingRequests.values()).filter((t) => now - t < 3500);
       if (activeRecent.length === 0) break;
-      await sleep(70);
+      await sleep(60);
     }
   }
 
@@ -755,6 +755,38 @@ export class HumanBrowserController {
     }
   }
 
+  private async resolveSnapshotElementObjectId(
+    matched: SnapshotElement,
+    mainSessionId: string
+  ): Promise<{ objectId?: string; sessionId: string }> {
+    const cdp = this.requireCdp();
+    const targetSessionId = matched.frameSessionId ?? mainSessionId;
+
+    if (matched.domRefKey) {
+      const evalRes = await cdp.send<{ result?: { objectId?: string } }>(
+        'Runtime.evaluate',
+        {
+          expression: `globalThis[Symbol.for('cbh.snapshotElements')]?.get(${JSON.stringify(matched.domRefKey)}) || null`,
+        },
+        targetSessionId
+      );
+      if (evalRes.result?.objectId) {
+        return { objectId: evalRes.result.objectId, sessionId: targetSessionId };
+      }
+    }
+
+    if (matched.backendDOMNodeId > 0) {
+      const resolved = await cdp.send<{ object?: { objectId?: string } }>(
+        'DOM.resolveNode',
+        { backendNodeId: matched.backendDOMNodeId },
+        targetSessionId
+      );
+      return { objectId: resolved.object?.objectId, sessionId: targetSessionId };
+    }
+
+    return { objectId: undefined, sessionId: targetSessionId };
+  }
+
   /** Resolves `@eN`, CSS selector, or visible text/label into a live element and viewport box. */
   private async resolveTargetElement(
     mainSessionId: string,
@@ -776,27 +808,19 @@ export class HumanBrowserController {
           );
         }
         displayName = matched.name || matched.role;
-        targetSessionId = matched.frameSessionId ?? mainSessionId;
-        backendNodeId = matched.backendDOMNodeId;
-        const resolved = await cdp.send<{ object?: { objectId?: string } }>(
-          'DOM.resolveNode',
-          { backendNodeId: matched.backendDOMNodeId },
-          targetSessionId
-        );
-        objectId = resolved.object?.objectId;
+        backendNodeId = matched.backendDOMNodeId || undefined;
+        const resolved = await this.resolveSnapshotElementObjectId(matched, mainSessionId);
+        targetSessionId = resolved.sessionId;
+        objectId = resolved.objectId;
       } else {
         let matched = matchSnapshotElement(this.lastSnapshot, targetExpr);
         if (matched) {
           displayName = matched.name || matched.role;
-          targetSessionId = matched.frameSessionId ?? mainSessionId;
-          backendNodeId = matched.backendDOMNodeId;
+          backendNodeId = matched.backendDOMNodeId || undefined;
           try {
-            const resolved = await cdp.send<{ object?: { objectId?: string } }>(
-              'DOM.resolveNode',
-              { backendNodeId: matched.backendDOMNodeId },
-              targetSessionId
-            );
-            objectId = resolved.object?.objectId;
+            const resolved = await this.resolveSnapshotElementObjectId(matched, mainSessionId);
+            targetSessionId = resolved.sessionId;
+            objectId = resolved.objectId;
           } catch {
             objectId = undefined;
           }
@@ -806,14 +830,10 @@ export class HumanBrowserController {
           matched = matchSnapshotElement(fresh.elements, targetExpr);
           if (matched) {
             displayName = matched.name || matched.role;
-            targetSessionId = matched.frameSessionId ?? mainSessionId;
-            backendNodeId = matched.backendDOMNodeId;
-            const resolved = await cdp.send<{ object?: { objectId?: string } }>(
-              'DOM.resolveNode',
-              { backendNodeId: matched.backendDOMNodeId },
-              targetSessionId
-            );
-            objectId = resolved.object?.objectId;
+            backendNodeId = matched.backendDOMNodeId || undefined;
+            const resolved = await this.resolveSnapshotElementObjectId(matched, mainSessionId);
+            targetSessionId = resolved.sessionId;
+            objectId = resolved.objectId;
           }
         }
       }
@@ -1640,10 +1660,10 @@ export class HumanBrowserController {
     return { waited: `${ms}ms` };
   }
 
-  /** High-level human search: opens engine if needed, finds the search box, clicks, types, and submits. */
+  /** High-level human search: opens engine or `url` if needed, finds the search box, clicks, types, and submits. */
   async search(
     query: string,
-    options: { engine?: SearchEngine; submit?: boolean; speed?: number } = {}
+    options: { engine?: SearchEngine; url?: string; submit?: boolean; speed?: number } = {}
   ): Promise<{ query: string; url: string; title: string }> {
     const engine = options.engine ?? 'current';
     const submit = options.submit !== false;
@@ -1651,7 +1671,9 @@ export class HumanBrowserController {
     const active = this.ensureActiveTarget();
     const currentMeta = await this.getPageMeta(active.sessionId);
 
-    if (engine !== 'current') {
+    if (options.url) {
+      await this.open(options.url);
+    } else if (engine !== 'current') {
       await this.open(SEARCH_ENGINE_URLS[engine]);
     } else if (!currentMeta.url || currentMeta.url === 'about:blank') {
       await this.open(SEARCH_ENGINE_URLS.duckduckgo);
@@ -1661,7 +1683,7 @@ export class HumanBrowserController {
     const candidate = findSearchCandidateInSnapshot(snap.elements);
     const targetExpr = candidate
       ? candidate.ref
-      : 'css:input[type="search"], input[name="q"], input[name="search_query"], textarea[name="q"], input[type="text"]';
+      : 'css:input[type="search"], input[name="q"], input[name="field-keywords"], input[name="search_query"], textarea[name="q"], input[type="text"]';
 
     await this.type(targetExpr, query, { clear: true, submit, speed });
     const updated = this.ensureActiveTarget();
@@ -2010,8 +2032,15 @@ export class HumanBrowserController {
   private async paintAnnotationBadges(sessionId: string, elements: SnapshotElement[]): Promise<void> {
     const cdp = this.requireCdp();
     const boxes: Array<{ ref: string; rect: Rect }> = [];
+    const vp = await this.getViewportSize(sessionId);
 
     for (const el of elements) {
+      if (el.rect) {
+        if (el.rect.y + el.rect.height > 0 && el.rect.y < vp.height) {
+          boxes.push({ ref: el.ref, rect: el.rect });
+        }
+        continue;
+      }
       const elSession = el.frameSessionId ?? sessionId;
       try {
         const res = await cdp.send<{ object?: { objectId?: string } }>(
