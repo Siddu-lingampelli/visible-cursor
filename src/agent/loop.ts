@@ -41,7 +41,7 @@ interface ProviderConfig {
   model: string;
 }
 
-/** Loads `.env` key-values into `process.env` without overriding existing environment variables. */
+/** Loads non-empty `.env` key-values into `process.env` so project `.env` can override stale OS env vars. */
 export function loadDotEnv(cwd = process.cwd()): void {
   const envPath = path.join(cwd, '.env');
   if (!fs.existsSync(envPath)) return;
@@ -56,7 +56,7 @@ export function loadDotEnv(cwd = process.cwd()): void {
     if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
       val = val.slice(1, -1);
     }
-    if (process.env[key] === undefined) {
+    if (val !== '') {
       process.env[key] = val;
     }
   }
@@ -101,11 +101,15 @@ export function resolveProviderConfig(options: Partial<AgentRunOptions> = {}): P
   }
 
   if (options.provider === 'ollama' || (!options.provider && !process.env.OPENAI_API_KEY && process.env.OLLAMA_HOST)) {
-    const host = options.baseUrl ?? process.env.OLLAMA_HOST ?? 'http://127.0.0.1:11434';
+    let host = (options.baseUrl ?? process.env.OLLAMA_HOST ?? 'http://127.0.0.1:11434').trim();
+    if (!/^https?:\/\//i.test(host)) {
+      host = `http://${host}`;
+    }
+    host = host.replace('://0.0.0.0', '://127.0.0.1').replace(/\/+$/, '');
     return {
       provider: 'ollama',
       apiKey: options.apiKey ?? 'ollama',
-      baseUrl: `${host.replace(/\/+$/, '')}/v1`,
+      baseUrl: `${host}/v1`,
       model: explicitModel ?? 'qwen2.5:14b',
     };
   }
