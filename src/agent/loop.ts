@@ -1,0 +1,523 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DaemonClient, type EnsureDaemonOptions } from '../daemon/client.js';
+import type { SnapshotResult } from '../types.js';
+
+export type LlmProvider = 'openai' | 'anthropic' | 'gemini' | 'openrouter' | 'ollama';
+
+export interface AgentRunOptions {
+  goal: string;
+  session?: string;
+  maxSteps?: number;
+  vision?: boolean;
+  provider?: LlmProvider;
+  model?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  speed?: number;
+  daemonOptions?: EnsureDaemonOptions;
+  onStep?: (info: { step: number; tool: string; args: Record<string, unknown>; result: string }) => void;
+}
+
+export interface AgentToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+export interface AgentTurnDecision {
+  text?: string;
+  toolCalls: AgentToolCall[];
+}
+
+export interface AgentTransport {
+  callAction<T = Record<string, unknown>>(action: string, args?: Record<string, unknown>): Promise<T>;
+}
+
+interface ProviderConfig {
+  provider: LlmProvider;
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+}
+
+/** Loads `.env` key-values into `process.env` without overriding existing environment variables. */
+export function loadDotEnv(cwd = process.cwd()): void {
+  const envPath = path.join(cwd, '.env');
+  if (!fs.existsSync(envPath)) return;
+  const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let val = trimmed.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (process.env[key] === undefined) {
+      process.env[key] = val;
+    }
+  }
+}
+
+/** Resolves LLM provider settings from explicit options or environment variables. */
+export function resolveProviderConfig(options: Partial<AgentRunOptions> = {}): ProviderConfig {
+  loadDotEnv();
+  const explicitModel = options.model ?? process.env.CURSOR_BROWSER_MODEL;
+
+  if (options.provider === 'anthropic' || (!options.provider && !process.env.OPENAI_API_KEY && process.env.ANTHROPIC_API_KEY)) {
+    const apiKey = options.apiKey ?? process.env.ANTHROPIC_API_KEY ?? '';
+    if (!apiKey) throw new Error('ANTHROPIC_API_KEY is required for Anthropic provider.');
+    return {
+      provider: 'anthropic',
+      apiKey,
+      baseUrl: (options.baseUrl ?? process.env.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com').replace(/\/+$/, ''),
+      model: explicitModel ?? 'claude-sonnet-4-20250514',
+    };
+  }
+
+  if (options.provider === 'gemini' || (!options.provider && !process.env.OPENAI_API_KEY && !process.env.OPENROUTER_API_KEY && process.env.GEMINI_API_KEY)) {
+    const apiKey = options.apiKey ?? process.env.GEMINI_API_KEY ?? '';
+    if (!apiKey) throw new Error('GEMINI_API_KEY is required for Gemini provider.');
+    return {
+      provider: 'gemini',
+      apiKey,
+      baseUrl: (options.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta/openai').replace(/\/+$/, ''),
+      model: explicitModel ?? 'gemini-2.5-flash',
+    };
+  }
+
+  if (options.provider === 'openrouter' || (!options.provider && !process.env.OPENAI_API_KEY && process.env.OPENROUTER_API_KEY)) {
+    const apiKey = options.apiKey ?? process.env.OPENROUTER_API_KEY ?? '';
+    if (!apiKey) throw new Error('OPENROUTER_API_KEY is required for OpenRouter provider.');
+    return {
+      provider: 'openrouter',
+      apiKey,
+      baseUrl: (options.baseUrl ?? 'https://openrouter.ai/api/v1').replace(/\/+$/, ''),
+      model: explicitModel ?? 'openai/gpt-4o-mini',
+    };
+  }
+
+  if (options.provider === 'ollama' || (!options.provider && !process.env.OPENAI_API_KEY && process.env.OLLAMA_HOST)) {
+    const host = options.baseUrl ?? process.env.OLLAMA_HOST ?? 'http://127.0.0.1:11434';
+    return {
+      provider: 'ollama',
+      apiKey: options.apiKey ?? 'ollama',
+      baseUrl: `${host.replace(/\/+$/, '')}/v1`,
+      model: explicitModel ?? 'qwen2.5:14b',
+    };
+  }
+
+  const openaiKey = options.apiKey ?? process.env.OPENAI_API_KEY ?? '';
+  const baseUrl = (options.baseUrl ?? process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1').replace(/\/+$/, '');
+  if (!openaiKey && !options.baseUrl && !process.env.OPENAI_BASE_URL) {
+    throw new Error(
+      'No LLM API key found for autonomous mode. Set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, or OLLAMA_HOST (or use CLI/MCP commands directly without an API key).'
+    );
+  }
+
+  return {
+    provider: 'openai',
+    apiKey: openaiKey || 'local',
+    baseUrl,
+    model: explicitModel ?? 'gpt-4o-mini',
+  };
+}
+
+const TOOL_DEFINITIONS = [
+  {
+    name: 'browser_open',
+    description: 'Navigate Chrome to a URL.',
+    parameters: {
+      type: 'object',
+      properties: { url: { type: 'string' } },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'browser_click',
+    description: 'Visibly glide the glowing cursor and click an element (@eN ref, visible label, or css:selector).',
+    parameters: {
+      type: 'object',
+      properties: { target: { type: 'string' } },
+      required: ['target'],
+    },
+  },
+  {
+    name: 'browser_type',
+    description: 'Visibly move the cursor to an input, click it, and type text human-style.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string' },
+        text: { type: 'string' },
+        clear: { type: 'boolean' },
+        submit: { type: 'boolean' },
+      },
+      required: ['target', 'text'],
+    },
+  },
+  {
+    name: 'browser_search',
+    description: 'Find the search bar (or open a search engine), click it visibly, type query, and submit.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        engine: { type: 'string', enum: ['current', 'google', 'duckduckgo', 'bing', 'youtube'] },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'browser_scroll',
+    description: 'Smoothly scroll the page up or down like a human.',
+    parameters: {
+      type: 'object',
+      properties: {
+        direction: { type: 'string', enum: ['up', 'down'] },
+        amount: { type: 'number' },
+      },
+      required: ['direction'],
+    },
+  },
+  {
+    name: 'browser_press',
+    description: 'Press a keyboard key such as Enter, Tab, or Escape.',
+    parameters: {
+      type: 'object',
+      properties: { key: { type: 'string' } },
+      required: ['key'],
+    },
+  },
+  {
+    name: 'browser_back',
+    description: 'Go back one page in history.',
+    parameters: { type: 'object', properties: {} },
+  },
+  {
+    name: 'browser_wait',
+    description: 'Wait briefly in milliseconds for page updates.',
+    parameters: {
+      type: 'object',
+      properties: { ms: { type: 'number' } },
+      required: ['ms'],
+    },
+  },
+  {
+    name: 'finish_task',
+    description: 'Call once the user goal is completed with a concise verified summary.',
+    parameters: {
+      type: 'object',
+      properties: { summary: { type: 'string' } },
+      required: ['summary'],
+    },
+  },
+];
+
+const SYSTEM_PROMPT = `You are controlling a visible Chrome/Chromium browser with a glowing human-like cursor.
+Every click, type, search, and scroll moves the visible cursor and interacts like a real person on screen.
+
+Rules:
+- Prefer clicking using the exact @eN ref from the latest accessibility snapshot.
+- Use browser_search when you want to search on Google, DuckDuckGo, Bing, YouTube, or the current site's search bar.
+- Use browser_scroll when the element you expect might be further down the page.
+- Observe the updated snapshot after every step and stop by calling finish_task as soon as the goal is achieved.`;
+
+async function callOpenAiCompatible(
+  cfg: ProviderConfig,
+  messages: Array<Record<string, unknown>>
+): Promise<AgentTurnDecision> {
+  const res = await fetch(`${cfg.baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${cfg.apiKey}`,
+    },
+    body: JSON.stringify({
+      model: cfg.model,
+      messages,
+      tools: TOOL_DEFINITIONS.map((t) => ({ type: 'function', function: t })),
+      tool_choice: 'auto',
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`LLM request failed (${res.status}): ${await res.text()}`);
+  }
+
+  const json = (await res.json()) as {
+    choices?: Array<{
+      message?: {
+        content?: string | null;
+        tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }>;
+      };
+    }>;
+  };
+
+  const msg = json.choices?.[0]?.message;
+  const toolCalls: AgentToolCall[] = (msg?.tool_calls ?? []).map((tc) => {
+    let args: Record<string, unknown> = {};
+    try {
+      args = JSON.parse(tc.function.arguments || '{}') as Record<string, unknown>;
+    } catch {
+      args = {};
+    }
+    return { id: tc.id, name: tc.function.name, args };
+  });
+
+  return { text: msg?.content ?? undefined, toolCalls };
+}
+
+async function callAnthropic(
+  cfg: ProviderConfig,
+  messages: Array<{ role: 'user' | 'assistant'; content: unknown }>
+): Promise<AgentTurnDecision> {
+  const res = await fetch(`${cfg.baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': cfg.apiKey,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model: cfg.model,
+      max_tokens: 1024,
+      system: SYSTEM_PROMPT,
+      messages,
+      tools: TOOL_DEFINITIONS.map((t) => ({
+        name: t.name,
+        description: t.description,
+        input_schema: t.parameters,
+      })),
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Anthropic request failed (${res.status}): ${await res.text()}`);
+  }
+
+  const json = (await res.json()) as {
+    content?: Array<
+      | { type: 'text'; text: string }
+      | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
+    >;
+  };
+
+  const blocks = json.content ?? [];
+  const text = blocks
+    .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+    .map((b) => b.text)
+    .join('\n')
+    .trim();
+
+  const toolCalls: AgentToolCall[] = blocks
+    .filter((b): b is { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> } => b.type === 'tool_use')
+    .map((b) => ({ id: b.id, name: b.name, args: b.input ?? {} }));
+
+  return { text: text || undefined, toolCalls };
+}
+
+/** Runs an autonomous LLM loop that drives Chrome visibly step-by-step via the human cursor engine. */
+export async function runAgentTask(
+  options: AgentRunOptions,
+  customTransport?: AgentTransport,
+  customDecider?: (messages: unknown[]) => Promise<AgentTurnDecision>
+): Promise<{ summary: string; steps: number; finalUrl: string }> {
+  const maxSteps = options.maxSteps ?? 18;
+  const daemon = customTransport
+    ? null
+    : new DaemonClient(options.session ?? 'default');
+
+  const transport: AgentTransport = customTransport ?? {
+    callAction: (action, args) => daemon!.call(action, args, options.daemonOptions),
+  };
+
+  const providerCfg = customDecider ? null : resolveProviderConfig(options);
+
+  const openAiHistory: Array<Record<string, unknown>> = [
+    { role: 'system', content: SYSTEM_PROMPT },
+  ];
+  const anthropicHistory: Array<{ role: 'user' | 'assistant'; content: unknown }> = [];
+
+  let finalUrl = '';
+  let stepsExecuted = 0;
+
+  for (let step = 1; step <= maxSteps; step++) {
+    const snap = await transport.callAction<SnapshotResult>('snapshot', { includeContext: true });
+    finalUrl = snap.url;
+
+    let screenshotBase64: string | undefined;
+    if (options.vision) {
+      const shot = await transport.callAction<{ base64: string }>('screenshot', { annotate: true });
+      screenshotBase64 = shot.base64;
+    }
+
+    const observationText = `Goal: ${options.goal}\nStep ${step}/${maxSteps}\nCurrent browser state:\n${snap.text}`;
+
+    let decision: AgentTurnDecision;
+    if (customDecider) {
+      decision = await customDecider([observationText]);
+    } else if (providerCfg!.provider === 'anthropic') {
+      const content: Array<Record<string, unknown>> = [{ type: 'text', text: observationText }];
+      if (screenshotBase64) {
+        content.push({
+          type: 'image',
+          source: { type: 'base64', media_type: 'image/png', data: screenshotBase64 },
+        });
+      }
+      anthropicHistory.push({ role: 'user', content });
+      decision = await callAnthropic(providerCfg!, anthropicHistory);
+      const assistantBlocks: Array<Record<string, unknown>> = [];
+      if (decision.text) assistantBlocks.push({ type: 'text', text: decision.text });
+      for (const tc of decision.toolCalls) {
+        assistantBlocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.args });
+      }
+      anthropicHistory.push({ role: 'assistant', content: assistantBlocks });
+    } else {
+      const userContent: unknown = screenshotBase64
+        ? [
+            { type: 'text', text: observationText },
+            { type: 'image_url', image_url: { url: `data:image/png;base64,${screenshotBase64}` } },
+          ]
+        : observationText;
+      openAiHistory.push({ role: 'user', content: userContent });
+      decision = await callOpenAiCompatible(providerCfg!, openAiHistory);
+      openAiHistory.push({
+        role: 'assistant',
+        content: decision.text ?? null,
+        ...(decision.toolCalls.length > 0
+          ? {
+              tool_calls: decision.toolCalls.map((tc) => ({
+                id: tc.id,
+                type: 'function',
+                function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+              })),
+            }
+          : {}),
+      });
+    }
+
+    if (decision.toolCalls.length === 0) {
+      return {
+        summary: decision.text ?? 'Completed without additional actions.',
+        steps: stepsExecuted,
+        finalUrl,
+      };
+    }
+
+    const anthropicResults: Array<Record<string, unknown>> = [];
+
+    for (const tc of decision.toolCalls) {
+      if (tc.name === 'finish_task') {
+        const summary = String(tc.args.summary ?? 'Task completed.');
+        return { summary, steps: stepsExecuted, finalUrl };
+      }
+
+      stepsExecuted++;
+      const speedArg = options.speed ? { speed: options.speed } : {};
+      let resultText = '';
+
+      try {
+        switch (tc.name) {
+          case 'browser_open': {
+            const res = await transport.callAction<{ url: string; title: string }>('open', {
+              url: tc.args.url,
+            });
+            finalUrl = res.url;
+            resultText = `Opened ${res.url} (${res.title})`;
+            break;
+          }
+          case 'browser_click': {
+            const res = await transport.callAction<{ clicked: string; url: string }>('click', {
+              target: tc.args.target,
+              ...speedArg,
+            });
+            finalUrl = res.url;
+            resultText = `Clicked ${res.clicked} -> ${res.url}`;
+            break;
+          }
+          case 'browser_type': {
+            const res = await transport.callAction<{ target: string; url: string }>('type', {
+              target: tc.args.target,
+              text: tc.args.text,
+              clear: Boolean(tc.args.clear),
+              submit: Boolean(tc.args.submit),
+              ...speedArg,
+            });
+            finalUrl = res.url;
+            resultText = `Typed into ${res.target} -> ${res.url}`;
+            break;
+          }
+          case 'browser_search': {
+            const res = await transport.callAction<{ query: string; url: string; title: string }>(
+              'search',
+              { query: tc.args.query, engine: tc.args.engine ?? 'current', ...speedArg }
+            );
+            finalUrl = res.url;
+            resultText = `Searched "${res.query}" -> ${res.url} (${res.title})`;
+            break;
+          }
+          case 'browser_scroll': {
+            const res = await transport.callAction<{ direction: string; amount: number }>('scroll', {
+              direction: tc.args.direction ?? 'down',
+              amount: tc.args.amount ?? 520,
+              ...speedArg,
+            });
+            resultText = `Scrolled ${res.direction} by ${res.amount}px`;
+            break;
+          }
+          case 'browser_press': {
+            await transport.callAction('press', { key: tc.args.key, ...speedArg });
+            resultText = `Pressed ${String(tc.args.key)}`;
+            break;
+          }
+          case 'browser_back': {
+            const res = await transport.callAction<{ url: string }>('back', {});
+            finalUrl = res.url;
+            resultText = `Navigated back to ${res.url}`;
+            break;
+          }
+          case 'browser_wait': {
+            const ms = Number(tc.args.ms ?? 700);
+            await transport.callAction('wait', { ms });
+            resultText = `Waited ${ms}ms`;
+            break;
+          }
+          default:
+            resultText = `Unsupported tool: ${tc.name}`;
+        }
+      } catch (err) {
+        resultText = `Error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+
+      options.onStep?.({ step, tool: tc.name, args: tc.args, result: resultText });
+
+      if (providerCfg?.provider === 'anthropic') {
+        anthropicResults.push({
+          type: 'tool_result',
+          tool_use_id: tc.id,
+          content: resultText,
+        });
+      } else if (!customDecider) {
+        openAiHistory.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          content: resultText,
+        });
+      }
+    }
+
+    if (providerCfg?.provider === 'anthropic' && anthropicResults.length > 0) {
+      anthropicHistory.push({ role: 'user', content: anthropicResults });
+    }
+  }
+
+  return {
+    summary: `Reached max steps (${maxSteps}) at ${finalUrl}`,
+    steps: stepsExecuted,
+    finalUrl,
+  };
+}
