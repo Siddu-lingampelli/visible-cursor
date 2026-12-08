@@ -193,17 +193,95 @@ const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: 'browser_drag',
+    description: 'Visibly drag from source element to destination element.',
+    parameters: {
+      type: 'object',
+      properties: {
+        source: { type: 'string' },
+        target: { type: 'string' },
+      },
+      required: ['source', 'target'],
+    },
+  },
+  {
+    name: 'browser_select',
+    description: 'Visibly select dropdown option(s) on a <select> or custom combobox.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string' },
+        values: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['target', 'values'],
+    },
+  },
+  {
+    name: 'browser_check',
+    description: 'Visibly check or uncheck a checkbox, switch, or radio control.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string' },
+        checked: { type: 'boolean' },
+      },
+      required: ['target', 'checked'],
+    },
+  },
+  {
+    name: 'browser_upload',
+    description: 'Upload local file(s) onto a file input or upload button.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string' },
+        files: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['target', 'files'],
+    },
+  },
+  {
+    name: 'browser_get',
+    description: 'Extract text, HTML, input value, or attribute from an element or page.',
+    parameters: {
+      type: 'object',
+      properties: {
+        what: { type: 'string', enum: ['text', 'html', 'value', 'attr', 'url', 'title'] },
+        target: { type: 'string' },
+        attr: { type: 'string' },
+      },
+      required: ['what'],
+    },
+  },
+  {
+    name: 'browser_tab',
+    description: 'List, open, switch, or close Chrome tabs.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'new', 'switch', 'close'] },
+        targetOrUrl: { type: 'string' },
+      },
+      required: ['action'],
+    },
+  },
+  {
     name: 'browser_back',
     description: 'Go back one page in history.',
     parameters: { type: 'object', properties: {} },
   },
   {
     name: 'browser_wait',
-    description: 'Wait briefly in milliseconds for page updates.',
+    description: 'Wait for milliseconds, an element to appear, visible text, URL match, or network idle.',
     parameters: {
       type: 'object',
-      properties: { ms: { type: 'number' } },
-      required: ['ms'],
+      properties: {
+        ms: { type: 'number' },
+        target: { type: 'string' },
+        text: { type: 'string' },
+        urlGlob: { type: 'string' },
+        idle: { type: 'boolean' },
+      },
     },
   },
   {
@@ -474,6 +552,71 @@ export async function runAgentTask(
             resultText = `Pressed ${String(tc.args.key)}`;
             break;
           }
+          case 'browser_drag': {
+            const res = await transport.callAction<{ from: { x: number; y: number }; to: { x: number; y: number } }>(
+              'drag',
+              { source: tc.args.source, target: tc.args.target, ...speedArg }
+            );
+            resultText = `Dragged (${res.from.x},${res.from.y}) -> (${res.to.x},${res.to.y})`;
+            break;
+          }
+          case 'browser_select': {
+            const values = Array.isArray(tc.args.values) ? tc.args.values : [String(tc.args.value ?? '')];
+            const res = await transport.callAction<{ selected: string[]; target: string }>('select', {
+              target: tc.args.target,
+              values,
+              ...speedArg,
+            });
+            resultText = `Selected [${res.selected.join(', ')}] on ${res.target}`;
+            break;
+          }
+          case 'browser_check': {
+            const desired = tc.args.checked !== false;
+            const res = await transport.callAction<{ checked: boolean; target: string }>(
+              desired ? 'check' : 'uncheck',
+              { target: tc.args.target, ...speedArg }
+            );
+            resultText = `${res.target} checked=${String(res.checked)}`;
+            break;
+          }
+          case 'browser_upload': {
+            const files = Array.isArray(tc.args.files) ? tc.args.files : [String(tc.args.file ?? '')];
+            const res = await transport.callAction<{ files: string[]; target: string }>('upload', {
+              target: tc.args.target,
+              files,
+              ...speedArg,
+            });
+            resultText = `Uploaded ${res.files.length} file(s) to ${res.target}`;
+            break;
+          }
+          case 'browser_get': {
+            const res = await transport.callAction<{ value: string }>('get', {
+              what: tc.args.what ?? 'text',
+              target: tc.args.target,
+              attr: tc.args.attr,
+            });
+            resultText = String(res.value ?? '').slice(0, 4000);
+            break;
+          }
+          case 'browser_tab': {
+            const act = String(tc.args.action ?? 'list');
+            const mapAction =
+              act === 'new' ? 'tabNew' : act === 'switch' ? 'tabSwitch' : act === 'close' ? 'tabClose' : 'tabs';
+            const tabArgs =
+              act === 'new'
+                ? { url: tc.args.targetOrUrl ?? 'about:blank' }
+                : act === 'switch' || act === 'close'
+                  ? { target: tc.args.targetOrUrl }
+                  : {};
+            const res = await transport.callAction<{ tabs: Array<{ index: number; url: string; active: boolean }> }>(
+              mapAction,
+              tabArgs
+            );
+            resultText = res.tabs
+              .map((t) => `${t.active ? '*' : ' '} [${t.index}] ${t.url}`)
+              .join('\n');
+            break;
+          }
           case 'browser_back': {
             const res = await transport.callAction<{ url: string }>('back', {});
             finalUrl = res.url;
@@ -481,9 +624,14 @@ export async function runAgentTask(
             break;
           }
           case 'browser_wait': {
-            const ms = Number(tc.args.ms ?? 700);
-            await transport.callAction('wait', { ms });
-            resultText = `Waited ${ms}ms`;
+            const res = await transport.callAction<{ waited: string }>('wait', {
+              ms: tc.args.ms,
+              target: tc.args.target,
+              text: tc.args.text,
+              urlGlob: tc.args.urlGlob,
+              idle: tc.args.idle,
+            });
+            resultText = `Waited: ${res.waited}`;
             break;
           }
           default:

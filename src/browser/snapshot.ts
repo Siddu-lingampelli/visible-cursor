@@ -24,12 +24,19 @@ interface AxNode {
   backendDOMNodeId?: number;
 }
 
+export interface FrameSessionRef {
+  targetId: string;
+  sessionId: string;
+  url: string;
+}
+
 const INTERACTIVE_ROLES = new Set([
   'button',
   'link',
   'textbox',
   'searchbox',
   'combobox',
+  'listbox',
   'checkbox',
   'radio',
   'switch',
@@ -55,39 +62,26 @@ function asString(val?: AxValue): string {
   return String(val.value).replace(/\s+/g, ' ').trim();
 }
 
-/**
- * Extracts a compact, AI-friendly accessibility snapshot of the active page,
- * assigning stable short refs (`@e1`, `@e2`, ...) mapped to `backendDOMNodeId`.
- */
-export async function captureAccessibilitySnapshot(
+async function collectFromSession(
   cdp: CdpClient,
   sessionId: string,
-  options: { includeContext?: boolean; maxItems?: number } = {}
-): Promise<SnapshotResult> {
-  const maxItems = options.maxItems ?? 120;
-
-  const [metaRes, axRes] = await Promise.all([
-    cdp.send<{ result?: { value?: { url?: string; title?: string } } }>(
-      'Runtime.evaluate',
-      {
-        expression: `({ url: location.href, title: document.title })`,
-        returnByValue: true,
-      },
-      sessionId
-    ),
-    cdp.send<{ nodes?: AxNode[] }>('Accessibility.getFullAXTree', {}, sessionId),
-  ]);
-
-  const url = metaRes.result?.value?.url ?? '';
-  const title = metaRes.result?.value?.title ?? '';
+  options: { includeContext?: boolean; maxItems: number; frameIndex?: number; frameId?: string },
+  startCounter: number,
+  seenAcrossFrames?: Set<number>
+): Promise<{ items: SnapshotElement[]; lines: string[]; nextCounter: number }> {
+  const axRes = await cdp.send<{ nodes?: AxNode[] }>(
+    'Accessibility.getFullAXTree',
+    options.frameId ? { frameId: options.frameId } : {},
+    sessionId
+  );
   const nodes = axRes.nodes ?? [];
-
-  const elements: SnapshotElement[] = [];
-  const lines: string[] = [`URL: ${url}`, `Title: ${title}`];
-  let refCounter = 1;
+  const items: SnapshotElement[] = [];
+  const lines: string[] = [];
+  const seenBackendIds = seenAcrossFrames ?? new Set<number>();
+  let refCounter = startCounter;
 
   for (const node of nodes) {
-    if (elements.length >= maxItems) break;
+    if (items.length >= options.maxItems) break;
     if (node.ignored) continue;
 
     const role = asString(node.role).toLowerCase();
@@ -102,14 +96,22 @@ export async function captureAccessibilitySnapshot(
     const isInteractive = INTERACTIVE_ROLES.has(role);
     const isContext = options.includeContext && CONTEXT_ROLES.has(role);
     if (!isInteractive && !isContext) continue;
-    if (!node.backendDOMNodeId) continue;
+    if (!node.backendDOMNodeId || seenBackendIds.has(node.backendDOMNodeId)) continue;
     if (getProp(node, 'hidden') === true) continue;
 
-    // Skip nameless generic links/buttons unless they carry value/description
-    if (!name && !value && !description && role !== 'textbox' && role !== 'searchbox' && role !== 'combobox') {
+    if (
+      !name &&
+      !value &&
+      !description &&
+      role !== 'textbox' &&
+      role !== 'searchbox' &&
+      role !== 'combobox' &&
+      role !== 'listbox'
+    ) {
       continue;
     }
 
+    seenBackendIds.add(node.backendDOMNodeId);
     const ref = `@e${refCounter++}`;
     const focused = getProp(node, 'focused') === true;
     const disabled = getProp(node, 'disabled') === true;
@@ -130,13 +132,16 @@ export async function captureAccessibilitySnapshot(
       ...(value ? { value } : {}),
       ...(description ? { description } : {}),
       backendDOMNodeId: node.backendDOMNodeId,
+      frameSessionId: sessionId,
+      ...(options.frameIndex !== undefined ? { frameIndex: options.frameIndex } : {}),
       ...(focused ? { focused } : {}),
       ...(checked !== undefined ? { checked } : {}),
       ...(disabled ? { disabled } : {}),
     };
-    elements.push(item);
+    items.push(item);
 
     const flags: string[] = [];
+    if (options.frameIndex !== undefined) flags.push(`iframe:${options.frameIndex}`);
     if (value) flags.push(`value=${JSON.stringify(value)}`);
     if (focused) flags.push('focused');
     if (disabled) flags.push('disabled');
@@ -144,6 +149,117 @@ export async function captureAccessibilitySnapshot(
     const labelPart = name ? ` ${JSON.stringify(name)}` : '';
     const extraPart = flags.length > 0 ? ` (${flags.join(', ')})` : '';
     lines.push(`${ref} [${role}]${labelPart}${extraPart}`);
+  }
+
+  return { items, lines, nextCounter: refCounter };
+}
+
+/**
+ * Extracts a compact, AI-friendly accessibility snapshot of the active page
+ * and any attached out-of-process iframe sessions, assigning `@e1`, `@e2`, ... refs.
+ */
+export async function captureAccessibilitySnapshot(
+  cdp: CdpClient,
+  sessionId: string,
+  options: {
+    includeContext?: boolean;
+    maxItems?: number;
+    iframeSessions?: FrameSessionRef[];
+  } = {}
+): Promise<SnapshotResult> {
+  const maxItems = options.maxItems ?? 150;
+
+  const metaRes = await cdp.send<{ result?: { value?: { url?: string; title?: string } } }>(
+    'Runtime.evaluate',
+    {
+      expression: `({ url: location.href, title: document.title })`,
+      returnByValue: true,
+    },
+    sessionId
+  );
+
+  const url = metaRes.result?.value?.url ?? '';
+  const title = metaRes.result?.value?.title ?? '';
+
+  const seenMainBackendIds = new Set<number>();
+  const mainCollected = await collectFromSession(
+    cdp,
+    sessionId,
+    { includeContext: options.includeContext, maxItems },
+    1,
+    seenMainBackendIds
+  );
+
+  const elements = [...mainCollected.items];
+  const lines = [`URL: ${url}`, `Title: ${title}`, ...mainCollected.lines];
+  let nextCounter = mainCollected.nextCounter;
+  let iframeCounter = 1;
+
+  // Inspect any same-process child frames returned by Page.getFrameTree
+  try {
+    interface FrameTreeNode {
+      frame?: { id?: string };
+      childFrames?: FrameTreeNode[];
+    }
+    const treeRes = await cdp.send<{ frameTree?: FrameTreeNode }>('Page.getFrameTree', {}, sessionId);
+    const childIds: string[] = [];
+    const walk = (node?: FrameTreeNode) => {
+      for (const child of node?.childFrames ?? []) {
+        if (child.frame?.id) childIds.push(child.frame.id);
+        walk(child);
+      }
+    };
+    walk(treeRes.frameTree);
+
+    for (const fid of childIds) {
+      if (elements.length >= maxItems) break;
+      try {
+        const res = await collectFromSession(
+          cdp,
+          sessionId,
+          {
+            includeContext: options.includeContext,
+            maxItems: maxItems - elements.length,
+            frameIndex: iframeCounter,
+            frameId: fid,
+          },
+          nextCounter,
+          seenMainBackendIds
+        );
+        if (res.items.length > 0) {
+          iframeCounter++;
+          elements.push(...res.items);
+          lines.push(...res.lines);
+          nextCounter = res.nextCounter;
+        }
+      } catch {
+        // Out-of-process frames are handled below via attached iframe sessions
+      }
+    }
+  } catch {
+    // ignore if frame tree unavailable
+  }
+
+  const iframes = options.iframeSessions ?? [];
+  for (let i = 0; i < iframes.length && elements.length < maxItems; i++) {
+    const frame = iframes[i];
+    try {
+      const remaining = maxItems - elements.length;
+      const frameCollected = await collectFromSession(
+        cdp,
+        frame.sessionId,
+        { includeContext: options.includeContext, maxItems: remaining, frameIndex: iframeCounter },
+        nextCounter
+      );
+      if (frameCollected.items.length > 0) {
+        iframeCounter++;
+        elements.push(...frameCollected.items);
+        lines.push(...frameCollected.lines);
+        nextCounter = frameCollected.nextCounter;
+      }
+    } catch {
+      // Ignore transient detached iframe targets
+    }
   }
 
   return {
@@ -170,15 +286,12 @@ export function matchSnapshotElement(
   const lower = trimmed.toLowerCase();
   const candidates = elements.filter((e) => !e.disabled);
 
-  // 1. Exact accessible name match
   const exact = candidates.find((e) => e.name.toLowerCase() === lower);
   if (exact) return exact;
 
-  // 2. Prefix match
   const prefix = candidates.find((e) => e.name.toLowerCase().startsWith(lower));
   if (prefix) return prefix;
 
-  // 3. Substring match on name, description, or value
   const contains = candidates.find(
     (e) =>
       e.name.toLowerCase().includes(lower) ||

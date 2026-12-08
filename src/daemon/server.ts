@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { HumanBrowserController, type SearchEngine } from '../browser/controller.js';
-import type { DaemonResponse, SessionMetadata } from '../types.js';
+import type { BrowserCookie, DaemonResponse, SessionMetadata } from '../types.js';
 import { getProfileDirPath, getSessionFilePath, sanitizeSessionName } from './paths.js';
 
 interface ActionRequest {
@@ -86,6 +86,34 @@ async function dispatchAction(
       });
     case 'hover':
       return await controller.hover(String(args.target), { speed, seed });
+    case 'drag':
+      return await controller.drag(String(args.source), String(args.target), { speed, seed });
+    case 'select':
+      return await controller.select(
+        String(args.target),
+        Array.isArray(args.values) ? args.values.map(String) : [String(args.value ?? '')],
+        {
+          by: (args.by as 'value' | 'label' | 'auto') ?? 'auto',
+          speed,
+        }
+      );
+    case 'check':
+      return await controller.setChecked(String(args.target), true, { speed });
+    case 'uncheck':
+      return await controller.setChecked(String(args.target), false, { speed });
+    case 'upload':
+      return await controller.upload(
+        String(args.target),
+        Array.isArray(args.files) ? args.files.map(String) : [String(args.file ?? '')],
+        { speed }
+      );
+    case 'dialog':
+      return await controller.handleDialog(
+        (args.op as 'accept' | 'dismiss' | 'status') ?? 'status',
+        args.promptText !== undefined ? String(args.promptText) : undefined
+      );
+    case 'autoDialog':
+      return { autoDialog: controller.setAutoDialog(Boolean(args.enabled)) };
     case 'type':
       return await controller.type(String(args.target), String(args.text ?? ''), {
         clear: Boolean(args.clear),
@@ -133,11 +161,57 @@ async function dispatchAction(
       });
     case 'eval':
       return { value: await controller.evalExpression(String(args.expression ?? '')) };
-    case 'wait': {
-      const ms = Math.max(0, Math.min(30_000, Number(args.ms ?? 500)));
-      await new Promise((r) => setTimeout(r, ms));
-      return { waitedMs: ms };
-    }
+    case 'get':
+      return {
+        value: await controller.getInfo(
+          (args.what as 'text' | 'html' | 'value' | 'attr' | 'url' | 'title') ?? 'text',
+          args.target ? String(args.target) : undefined,
+          args.attr ? String(args.attr) : undefined
+        ),
+      };
+    case 'highlight':
+      return await controller.highlight(
+        String(args.target),
+        typeof args.durationMs === 'number' ? args.durationMs : 1500
+      );
+    case 'cookies':
+      return (await controller.cookies(
+        (args.op as 'get' | 'set' | 'clear') ?? 'get',
+        args.cookie as BrowserCookie | undefined
+      )) as Record<string, unknown>;
+    case 'storage':
+      return {
+        value: await controller.storage(
+          (args.kind as 'local' | 'session') ?? 'local',
+          (args.op as 'get' | 'set' | 'clear') ?? 'get',
+          args.key !== undefined ? String(args.key) : undefined,
+          args.value !== undefined ? String(args.value) : undefined
+        ),
+      };
+    case 'stateSave':
+      return await controller.saveState(String(args.filePath));
+    case 'stateLoad':
+      return await controller.loadState(String(args.filePath));
+    case 'console':
+      return { entries: controller.getConsoleLogs(Boolean(args.clear)) };
+    case 'errors':
+      return { entries: controller.getPageErrors(Boolean(args.clear)) };
+    case 'network':
+      return {
+        entries: controller.getNetworkLog(
+          Boolean(args.clear),
+          args.filter ? String(args.filter) : undefined
+        ),
+      };
+    case 'wait':
+      return await controller.waitFor({
+        ms: typeof args.ms === 'number' ? args.ms : undefined,
+        target: args.target ? String(args.target) : undefined,
+        text: args.text ? String(args.text) : undefined,
+        urlGlob: args.urlGlob ? String(args.urlGlob) : undefined,
+        idle: Boolean(args.idle),
+        timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+      });
     case 'setSpeed':
       return { speed: controller.setSpeed(Number(args.speed ?? 1.0)) };
     case 'cursor':
@@ -162,6 +236,7 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
     chromePath: typeof flags['chrome-path'] === 'string' ? flags['chrome-path'] : undefined,
     cdpPort: typeof flags.cdp === 'string' ? Number(flags.cdp) : undefined,
     autoConnect: Boolean(flags['auto-connect']),
+    autoDialog: !Boolean(flags['no-auto-dialog']),
     width: typeof flags.width === 'string' ? Number(flags.width) : undefined,
     height: typeof flags.height === 'string' ? Number(flags.height) : undefined,
     speed,

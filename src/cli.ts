@@ -29,6 +29,12 @@ const VALUE_FLAGS = new Set([
   'base-url',
   'api-key',
   'duration',
+  'by',
+  'url',
+  'text',
+  'timeout',
+  'filter',
+  'attr',
 ]);
 
 export function parseCli(argv: string[]): ParsedCli {
@@ -97,14 +103,30 @@ Visible Human Cursor Actions:
   dblclick <target>             Glide cursor & double-click
   rightclick <target>           Glide cursor & right-click
   hover <target>                Glide cursor & hover
+  drag <src> <dst>              Glide cursor, hold left button, drag to target & release
   move <x> <y>                  Glide cursor smoothly to viewport coordinate (x, y)
   type <target> <text>          Glide cursor, click input, and type human-paced
     [--clear] [--submit]        Clear with Ctrl+A+Backspace first / press Enter after
+  select <target> <val...>      Click dropdown/combobox and select by value or label
+    [--by auto|value|label]
+  check <target> | uncheck <target> Visibly toggle checkboxes/switches when needed
+  upload <target> <files...>    Upload local file(s) without OS modal blocking
   search <query>                Find search box (or open engine), click, type & submit
     [--engine google|duckduckgo|bing|youtube|current]
   scroll <up|down|left|right> [px] Smooth human wheel scroll
   press <key>                   Press key or shortcut (Enter, Tab, Control+a)
-  wait <ms>                     Wait milliseconds
+  wait <ms|target>              Wait ms, element, --text <str>, --url <glob>, or --idle
+
+State, Dialogs & Debugging:
+  get <text|html|value|attr|url|title> [target] [--attr name]
+  highlight <target>            Flash glowing cyan outline around target element
+  dialog <status|accept|dismiss> [promptText]
+  cookies <get|set|clear> [json]
+  storage <local|session> <get|set|clear> [key] [value]
+  state <save|load> <file>      Save or restore cookies + localStorage
+  console [--clear]             Show captured console logs
+  errors [--clear]              Show captured uncaught page exceptions
+  network [--filter str]        Show captured network responses
 
 Automation & Integrations:
   run "<goal>"                  Autonomous AI agent loop driving Chrome with visible cursor
@@ -119,6 +141,7 @@ Global Options:
   --speed <mult>                Motion/typing speed multiplier (default: 1.0, range: 0.25-4.0)
   --cdp <port>                  Attach to existing Chrome remote-debugging port
   --auto-connect                Auto-discover running Chrome with CDP enabled
+  --no-auto-dialog              Keep JS alert/confirm/prompt dialogs open until 'dialog' command
   --chrome-path <path>          Custom Chrome/Chromium executable path
   --profile <dir>               Custom Chrome user-data-dir path
   --width <px> --height <px>    Initial Chrome window dimensions (default: 1366x880)
@@ -133,6 +156,7 @@ function getDaemonOptions(flags: Record<string, string | boolean>): EnsureDaemon
     profile: typeof flags.profile === 'string' ? flags.profile : undefined,
     cdpPort: typeof flags.cdp === 'string' ? Number(flags.cdp) : undefined,
     autoConnect: Boolean(flags['auto-connect']),
+    noAutoDialog: Boolean(flags['no-auto-dialog']),
     width: typeof flags.width === 'string' ? Number(flags.width) : undefined,
     height: typeof flags.height === 'string' ? Number(flags.height) : undefined,
     speed: typeof flags.speed === 'string' ? Number(flags.speed) : undefined,
@@ -304,6 +328,65 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       printOutput(res, asJson, `Hovered ${res.hovered} at (${res.point.x}, ${res.point.y})`);
       break;
     }
+    case 'drag': {
+      const source = positionals[0];
+      const target = positionals[1];
+      if (!source || !target) throw new Error('Usage: cursor-browser drag <source> <target>');
+      const res = await daemon.call<{ from: { x: number; y: number }; to: { x: number; y: number } }>(
+        'drag',
+        { source, target, speed },
+        daemonOpts
+      );
+      printOutput(res, asJson, `Dragged (${res.from.x}, ${res.from.y}) -> (${res.to.x}, ${res.to.y})`);
+      break;
+    }
+    case 'select': {
+      const target = positionals[0];
+      const values = positionals.slice(1);
+      if (!target || values.length === 0) {
+        throw new Error('Usage: cursor-browser select <target> <value...> [--by auto|value|label]');
+      }
+      const res = await daemon.call<{ selected: string[]; target: string }>(
+        'select',
+        { target, values, by: typeof flags.by === 'string' ? flags.by : 'auto', speed },
+        daemonOpts
+      );
+      printOutput(res, asJson, `Selected [${res.selected.join(', ')}] on ${res.target}`);
+      break;
+    }
+    case 'check':
+    case 'uncheck': {
+      const target = positionals[0];
+      if (!target) throw new Error(`Usage: cursor-browser ${command} <target>`);
+      const res = await daemon.call<{ changed: boolean; checked: boolean; target: string }>(
+        command,
+        { target, speed },
+        daemonOpts
+      );
+      printOutput(res, asJson, `${res.target}: checked=${String(res.checked)}`);
+      break;
+    }
+    case 'upload': {
+      const target = positionals[0];
+      const files = positionals.slice(1);
+      if (!target || files.length === 0) {
+        throw new Error('Usage: cursor-browser upload <target> <file...>');
+      }
+      const res = await daemon.call<{ files: string[]; target: string }>(
+        'upload',
+        { target, files, speed },
+        daemonOpts
+      );
+      printOutput(res, asJson, `Uploaded ${res.files.length} file(s) to ${res.target}`);
+      break;
+    }
+    case 'dialog': {
+      const op = (positionals[0] ?? 'status').toLowerCase();
+      const promptText = positionals.slice(1).join(' ') || undefined;
+      const res = await daemon.call('dialog', { op, promptText }, daemonOpts);
+      printOutput(res, asJson);
+      break;
+    }
     case 'move': {
       const x = Number(positionals[0]);
       const y = Number(positionals[1]);
@@ -429,10 +512,80 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       printOutput(res, asJson, typeof res.value === 'string' ? res.value : JSON.stringify(res.value, null, 2));
       break;
     }
+    case 'get': {
+      const what = (positionals[0] ?? 'text').toLowerCase();
+      const target = positionals[1];
+      const res = await daemon.call<{ value: string }>(
+        'get',
+        { what, target, attr: typeof flags.attr === 'string' ? flags.attr : undefined },
+        daemonOpts
+      );
+      printOutput(res, asJson, res.value);
+      break;
+    }
+    case 'highlight': {
+      const target = positionals[0];
+      if (!target) throw new Error('Usage: cursor-browser highlight <target>');
+      const res = await daemon.call('highlight', { target }, daemonOpts);
+      printOutput(res, asJson, `Highlighted ${target}`);
+      break;
+    }
+    case 'cookies': {
+      const op = (positionals[0] ?? 'get').toLowerCase();
+      const cookie = positionals[1] ? (JSON.parse(positionals.slice(1).join(' ')) as Record<string, unknown>) : undefined;
+      const res = await daemon.call('cookies', { op, cookie }, daemonOpts);
+      printOutput(res, asJson);
+      break;
+    }
+    case 'storage': {
+      const kind = (positionals[0] ?? 'local').toLowerCase();
+      const op = (positionals[1] ?? 'get').toLowerCase();
+      const key = positionals[2];
+      const value = positionals[3];
+      const res = await daemon.call('storage', { kind, op, key, value }, daemonOpts);
+      printOutput(res, asJson);
+      break;
+    }
+    case 'state': {
+      const op = (positionals[0] ?? '').toLowerCase();
+      const filePath = positionals[1];
+      if ((op !== 'save' && op !== 'load') || !filePath) {
+        throw new Error('Usage: cursor-browser state <save|load> <file>');
+      }
+      const res = await daemon.call(op === 'save' ? 'stateSave' : 'stateLoad', { filePath }, daemonOpts);
+      printOutput(res, asJson);
+      break;
+    }
+    case 'console':
+    case 'errors':
+    case 'network': {
+      const res = await daemon.call(
+        command,
+        {
+          clear: Boolean(flags.clear),
+          filter: typeof flags.filter === 'string' ? flags.filter : undefined,
+        },
+        daemonOpts
+      );
+      printOutput(res, asJson);
+      break;
+    }
     case 'wait': {
-      const ms = Number(positionals[0] ?? 500);
-      const res = await daemon.call('wait', { ms }, daemonOpts);
-      printOutput(res, asJson, `Waited ${ms}ms`);
+      const first = positionals[0];
+      const isNumeric = first !== undefined && /^\d+$/.test(first);
+      const res = await daemon.call<{ waited: string }>(
+        'wait',
+        {
+          ms: isNumeric ? Number(first) : undefined,
+          target: !isNumeric ? first : undefined,
+          text: typeof flags.text === 'string' ? flags.text : undefined,
+          urlGlob: typeof flags.url === 'string' ? flags.url : undefined,
+          idle: Boolean(flags.idle),
+          timeoutMs: typeof flags.timeout === 'string' ? Number(flags.timeout) : undefined,
+        },
+        daemonOpts
+      );
+      printOutput(res, asJson, `Waited: ${res.waited}`);
       break;
     }
     default:

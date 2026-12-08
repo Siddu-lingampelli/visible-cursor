@@ -3,7 +3,16 @@ export {
   captureAccessibilitySnapshot,
   findSearchCandidateInSnapshot,
   matchSnapshotElement,
+  type FrameSessionRef,
 } from './browser/snapshot.js';
+export {
+  clearAllCookies,
+  exportBrowserState,
+  getAllCookies,
+  importBrowserState,
+  manageWebStorage,
+  setBrowserCookie,
+} from './browser/state.js';
 export { CdpClient } from './cdp/client.js';
 export {
   discoverRunningChromeCdp,

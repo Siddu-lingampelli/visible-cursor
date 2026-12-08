@@ -311,18 +311,198 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
   );
 
   server.registerTool(
-    'browser_wait',
+    'browser_drag',
     {
-      title: 'Wait',
-      description: 'Waits briefly for page content or animations to settle.',
+      title: 'Human Cursor Drag & Drop',
+      description: 'Visibly moves to source, holds left mouse button, drags along a human curve to target, and releases.',
       inputSchema: {
-        ms: z.number().min(50).max(30_000).default(800),
+        source: z.string().describe('Source @eN ref, label, css:selector, or "x,y"'),
+        target: z.string().describe('Destination @eN ref, label, css:selector, or "x,y"'),
+        speed: speedField,
         session: sessionField,
       },
     },
-    async ({ ms, session }) => {
-      await getClient(session).call('wait', { ms }, config.daemonOptions);
-      return textResult(`Waited ${ms}ms`);
+    async ({ source, target, speed, session }) => {
+      const res = await getClient(session).call<{ from: { x: number; y: number }; to: { x: number; y: number } }>(
+        'drag',
+        { source, target, speed },
+        config.daemonOptions
+      );
+      return textResult(`Dragged from (${res.from.x}, ${res.from.y}) to (${res.to.x}, ${res.to.y})`);
+    }
+  );
+
+  server.registerTool(
+    'browser_select',
+    {
+      title: 'Select Dropdown Option',
+      description: 'Visibly clicks a <select> or custom ARIA combobox and selects option(s) by value or label.',
+      inputSchema: {
+        target: z.string().describe('Target <select> or combobox @eN ref, label, or css:selector'),
+        values: z.array(z.string()).min(1).describe('Option value(s) or visible label(s) to select'),
+        by: z.enum(['auto', 'value', 'label']).optional(),
+        speed: speedField,
+        session: sessionField,
+      },
+    },
+    async ({ target, values, by, speed, session }) => {
+      const res = await getClient(session).call<{ selected: string[]; target: string }>(
+        'select',
+        { target, values, by: by ?? 'auto', speed },
+        config.daemonOptions
+      );
+      return textResult(`Selected [${res.selected.join(', ')}] on ${JSON.stringify(res.target)}`);
+    }
+  );
+
+  server.registerTool(
+    'browser_check',
+    {
+      title: 'Check or Uncheck Toggle',
+      description: 'Visibly checks or unchecks a checkbox, radio button, or switch.',
+      inputSchema: {
+        target: z.string().describe('Target checkbox/switch @eN ref, label, or css:selector'),
+        checked: z.boolean().default(true).describe('Desired checked state (true = check, false = uncheck)'),
+        speed: speedField,
+        session: sessionField,
+      },
+    },
+    async ({ target, checked, speed, session }) => {
+      const res = await getClient(session).call<{ changed: boolean; checked: boolean; target: string }>(
+        checked ? 'check' : 'uncheck',
+        { target, speed },
+        config.daemonOptions
+      );
+      return textResult(
+        `${res.changed ? 'Updated' : 'Already'} ${JSON.stringify(res.target)} -> checked=${String(res.checked)}`
+      );
+    }
+  );
+
+  server.registerTool(
+    'browser_upload',
+    {
+      title: 'Upload Files',
+      description: 'Uploads local file(s) onto a file input or upload button without blocking on OS modal dialogs.',
+      inputSchema: {
+        target: z.string().describe('Target <input type="file"> or upload button (@eN, label, css:selector)'),
+        files: z.array(z.string()).min(1).describe('Local file path(s) to upload'),
+        speed: speedField,
+        session: sessionField,
+      },
+    },
+    async ({ target, files, speed, session }) => {
+      const res = await getClient(session).call<{ files: string[]; target: string }>(
+        'upload',
+        { target, files, speed },
+        config.daemonOptions
+      );
+      return textResult(`Uploaded ${res.files.length} file(s) to ${JSON.stringify(res.target)}`);
+    }
+  );
+
+  server.registerTool(
+    'browser_dialog',
+    {
+      title: 'Handle or Inspect JS Dialog',
+      description: 'Accept, dismiss, or check pending/recent alert, confirm, or prompt dialogs.',
+      inputSchema: {
+        action: z.enum(['status', 'accept', 'dismiss']).default('status'),
+        promptText: z.string().optional(),
+        session: sessionField,
+      },
+    },
+    async ({ action, promptText, session }) => {
+      const res = await getClient(session).call('dialog', { op: action, promptText }, config.daemonOptions);
+      return textResult(JSON.stringify(res, null, 2));
+    }
+  );
+
+  server.registerTool(
+    'browser_get',
+    {
+      title: 'Extract Page or Element Data',
+      description: 'Reads text, HTML, input value, attribute, URL, or title from the active page or a target element.',
+      inputSchema: {
+        what: z.enum(['text', 'html', 'value', 'attr', 'url', 'title']).default('text'),
+        target: z.string().optional().describe('Optional target element (@eN, label, or css:selector)'),
+        attr: z.string().optional().describe('Attribute name when what="attr"'),
+        session: sessionField,
+      },
+    },
+    async ({ what, target, attr, session }) => {
+      const res = await getClient(session).call<{ value: string }>(
+        'get',
+        { what, target, attr },
+        config.daemonOptions
+      );
+      return textResult(res.value);
+    }
+  );
+
+  server.registerTool(
+    'browser_state',
+    {
+      title: 'Save or Load Browser Auth State',
+      description: 'Saves or restores cookies and localStorage to/from a JSON file.',
+      inputSchema: {
+        action: z.enum(['save', 'load']),
+        filePath: z.string(),
+        session: sessionField,
+      },
+    },
+    async ({ action, filePath, session }) => {
+      const res = await getClient(session).call(
+        action === 'save' ? 'stateSave' : 'stateLoad',
+        { filePath },
+        config.daemonOptions
+      );
+      return textResult(JSON.stringify(res));
+    }
+  );
+
+  server.registerTool(
+    'browser_console',
+    {
+      title: 'Read Console Logs & Errors',
+      description: 'Returns recent browser console messages and uncaught page exceptions.',
+      inputSchema: {
+        clear: z.boolean().optional(),
+        session: sessionField,
+      },
+    },
+    async ({ clear, session }) => {
+      const client = getClient(session);
+      const [logs, errs] = await Promise.all([
+        client.call<{ entries: unknown[] }>('console', { clear: Boolean(clear) }, config.daemonOptions),
+        client.call<{ entries: unknown[] }>('errors', { clear: Boolean(clear) }, config.daemonOptions),
+      ]);
+      return textResult(JSON.stringify({ console: logs.entries, errors: errs.entries }, null, 2));
+    }
+  );
+
+  server.registerTool(
+    'browser_wait',
+    {
+      title: 'Wait for Time, Element, Text, URL, or Network Idle',
+      description: 'Waits for milliseconds, an element to appear, visible text, a URL pattern, or network idle.',
+      inputSchema: {
+        ms: z.number().min(50).max(30_000).optional(),
+        target: z.string().optional().describe('Wait until target element appears'),
+        text: z.string().optional().describe('Wait until text appears on page'),
+        urlGlob: z.string().optional().describe('Wait until URL matches pattern'),
+        idle: z.boolean().optional().describe('Wait for network & DOM settle'),
+        timeoutMs: z.number().optional(),
+        session: sessionField,
+      },
+    },
+    async ({ ms, target, text, urlGlob, idle, timeoutMs, session }) => {
+      const res = await getClient(session).call<{ waited: string }>(
+        'wait',
+        { ms, target, text, urlGlob, idle, timeoutMs },
+        config.daemonOptions
+      );
+      return textResult(`Waited: ${res.waited}`);
     }
   );
 

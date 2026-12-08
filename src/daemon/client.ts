@@ -11,6 +11,7 @@ export interface EnsureDaemonOptions {
   profile?: string;
   cdpPort?: number;
   autoConnect?: boolean;
+  noAutoDialog?: boolean;
   width?: number;
   height?: number;
   speed?: number;
@@ -68,6 +69,7 @@ export class DaemonClient {
     if (options.profile) args.push('--profile', options.profile);
     if (options.cdpPort) args.push('--cdp', String(options.cdpPort));
     if (options.autoConnect) args.push('--auto-connect');
+    if (options.noAutoDialog) args.push('--no-auto-dialog');
     if (options.width) args.push('--width', String(options.width));
     if (options.height) args.push('--height', String(options.height));
     if (options.speed) args.push('--speed', String(options.speed));

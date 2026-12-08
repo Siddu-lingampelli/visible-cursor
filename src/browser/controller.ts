@@ -1,6 +1,6 @@
+import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn, type ChildProcess } from 'node:child_process';
 import { CdpClient } from '../cdp/client.js';
 import {
   discoverRunningChromeCdp,
@@ -16,8 +16,13 @@ import {
 } from '../cursor/motion.js';
 import { buildCursorOverlayScript } from '../cursor/overlay.js';
 import type {
+  BrowserCookie,
+  ConsoleEntry,
   CursorState,
+  DialogInfo,
+  ErrorEntry,
   MotionOptions,
+  NetworkEntry,
   Point,
   Rect,
   SnapshotElement,
@@ -28,7 +33,16 @@ import {
   captureAccessibilitySnapshot,
   findSearchCandidateInSnapshot,
   matchSnapshotElement,
+  type FrameSessionRef,
 } from './snapshot.js';
+import {
+  clearAllCookies,
+  exportBrowserState,
+  getAllCookies,
+  importBrowserState,
+  manageWebStorage,
+  setBrowserCookie,
+} from './state.js';
 
 interface TargetRecord {
   targetId: string;
@@ -45,7 +59,17 @@ interface ElementBoxMetrics {
   viewportWidth: number;
   viewportHeight: number;
   tagName: string;
+  inputType: string;
   isEditable: boolean;
+  checked?: boolean;
+}
+
+interface ResolvedTarget {
+  objectId: string;
+  backendNodeId?: number;
+  sessionId: string;
+  displayName: string;
+  metrics: ElementBoxMetrics;
 }
 
 export type SearchEngine = 'google' | 'duckduckgo' | 'bing' | 'youtube' | 'current';
@@ -67,12 +91,29 @@ function parseCoordinateTarget(target: string): Point | null {
   return { x: Number(match[1]), y: Number(match[2]) };
 }
 
+function globToRegex(glob: string): RegExp {
+  const escaped = glob
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*/g, '.*')
+    .replace(/\*/g, '[^/]*')
+    .replace(/\?/g, '.');
+  return new RegExp(`^${escaped}$`, 'i');
+}
+
+function pushRing<T>(arr: T[], item: T, max = 120): void {
+  arr.push(item);
+  if (arr.length > max) {
+    arr.splice(0, arr.length - max);
+  }
+}
+
 export interface ControllerStartOptions {
   session: string;
   userDataDir: string;
   chromePath?: string;
   cdpPort?: number;
   autoConnect?: boolean;
+  autoDialog?: boolean;
   width?: number;
   height?: number;
   speed?: number;
@@ -80,7 +121,7 @@ export interface ControllerStartOptions {
 
 /**
  * Core Chrome/Chromium automation controller.
- * Reads DOM & Accessibility Tree over CDP for fast, accurate element targeting,
+ * Reads DOM & Accessibility Tree over CDP (including nested/cross-origin iframes),
  * while performing EVERY action through visible human cursor trajectories and
  * real CDP keyboard/wheel physics (never `page.click()` or silent DOM mutations).
  */
@@ -93,7 +134,9 @@ export class HumanBrowserController {
   private userDataDir = '';
 
   private targets = new Map<string, TargetRecord>();
+  private iframeTargets = new Map<string, FrameSessionRef>();
   private configuredSessions = new Set<string>();
+  private configuredIframeSessions = new Set<string>();
   private activeTargetId: string | null = null;
 
   private cursor: CursorState = {
@@ -106,6 +149,15 @@ export class HumanBrowserController {
   private lastSnapshot: SnapshotElement[] = [];
   private defaultSpeed = 1.0;
 
+  private autoDialog = true;
+  private dialogs: DialogInfo[] = [];
+  private pendingDialog: DialogInfo | null = null;
+
+  private pendingRequests = new Map<string, number>();
+  private consoleLogs: ConsoleEntry[] = [];
+  private pageErrors: ErrorEntry[] = [];
+  private networkLog: NetworkEntry[] = [];
+
   async start(options: ControllerStartOptions): Promise<{
     cdpPort: number;
     chromePid: number | null;
@@ -114,6 +166,7 @@ export class HumanBrowserController {
     ownedBrowser: boolean;
   }> {
     this.defaultSpeed = Math.max(0.25, Math.min(4.0, options.speed ?? 1.0));
+    this.autoDialog = options.autoDialog !== false;
     this.userDataDir = options.userDataDir;
 
     let wsEndpoint: string;
@@ -143,7 +196,6 @@ export class HumanBrowserController {
 
     this.registerTargetListeners(cdp);
 
-    // Enable flattened auto-attach across all existing and newly opened Chrome tabs
     await cdp.send('Target.setDiscoverTargets', { discover: true });
     await cdp.send('Target.setAutoAttach', {
       autoAttach: true,
@@ -177,34 +229,53 @@ export class HumanBrowserController {
     return this.defaultSpeed;
   }
 
+  setAutoDialog(enabled: boolean): boolean {
+    this.autoDialog = enabled;
+    return this.autoDialog;
+  }
+
   private registerTargetListeners(cdp: CdpClient): void {
     cdp.on('Target.attachedToTarget', (params: { sessionId?: string; targetInfo?: Record<string, unknown> }) => {
       const info = params.targetInfo ?? {};
       const targetId = String(info.targetId ?? '');
       const type = String(info.type ?? '');
       const sessionId = String(params.sessionId ?? '');
-      if (!targetId || !sessionId || type !== 'page') return;
+      if (!targetId || !sessionId) return;
 
-      this.targets.set(targetId, {
-        targetId,
-        sessionId,
-        type,
-        url: String(info.url ?? 'about:blank'),
-        title: String(info.title ?? ''),
-      });
-      if (!this.activeTargetId) {
-        this.activeTargetId = targetId;
+      if (type === 'page') {
+        this.targets.set(targetId, {
+          targetId,
+          sessionId,
+          type,
+          url: String(info.url ?? 'about:blank'),
+          title: String(info.title ?? ''),
+        });
+        if (!this.activeTargetId) {
+          this.activeTargetId = targetId;
+        }
+        void this.ensureSessionReady(sessionId);
+      } else if (type === 'iframe') {
+        this.iframeTargets.set(targetId, {
+          targetId,
+          sessionId,
+          url: String(info.url ?? ''),
+        });
+        void this.ensureIframeSessionReady(sessionId);
       }
-      void this.ensureSessionReady(sessionId);
     });
 
     cdp.on('Target.targetInfoChanged', (params: { targetInfo?: Record<string, unknown> }) => {
       const info = params.targetInfo ?? {};
       const targetId = String(info.targetId ?? '');
       const existing = this.targets.get(targetId);
-      if (!existing) return;
-      existing.url = String(info.url ?? existing.url);
-      existing.title = String(info.title ?? existing.title);
+      if (existing) {
+        existing.url = String(info.url ?? existing.url);
+        existing.title = String(info.title ?? existing.title);
+      }
+      const iframe = this.iframeTargets.get(targetId);
+      if (iframe) {
+        iframe.url = String(info.url ?? iframe.url);
+      }
     });
 
     cdp.on('Target.targetDestroyed', (params: { targetId?: string }) => {
@@ -214,6 +285,13 @@ export class HumanBrowserController {
         this.configuredSessions.delete(existing.sessionId);
       }
       this.targets.delete(targetId);
+
+      const iframe = this.iframeTargets.get(targetId);
+      if (iframe) {
+        this.configuredIframeSessions.delete(iframe.sessionId);
+      }
+      this.iframeTargets.delete(targetId);
+
       if (this.activeTargetId === targetId) {
         const next = this.targets.values().next().value;
         this.activeTargetId = next ? next.targetId : null;
@@ -237,6 +315,126 @@ export class HumanBrowserController {
         void this.injectOrSyncOverlay(sessionId);
       }
     });
+
+    cdp.on(
+      'Page.javascriptDialogOpening',
+      (
+        params: {
+          message?: string;
+          type?: 'alert' | 'confirm' | 'prompt' | 'beforeunload';
+          url?: string;
+          defaultPrompt?: string;
+        },
+        sessionId?: string
+      ) => {
+        const entry: DialogInfo = {
+          type: params.type ?? 'alert',
+          message: String(params.message ?? ''),
+          url: String(params.url ?? ''),
+          defaultPrompt: params.defaultPrompt,
+          handled: false,
+          timestamp: new Date().toISOString(),
+        };
+
+        if (this.autoDialog && sessionId) {
+          entry.handled = true;
+          entry.action = 'accept';
+          pushRing(this.dialogs, entry, 30);
+          this.pendingDialog = null;
+          void cdp
+            .send(
+              'Page.handleJavaScriptDialog',
+              {
+                accept: true,
+                ...(params.defaultPrompt !== undefined ? { promptText: params.defaultPrompt } : {}),
+              },
+              sessionId
+            )
+            .catch(() => {});
+        } else {
+          this.pendingDialog = entry;
+          pushRing(this.dialogs, entry, 30);
+        }
+      }
+    );
+
+    cdp.on(
+      'Runtime.consoleAPICalled',
+      (params: { type?: string; args?: Array<{ value?: unknown; description?: string }> }, sessionId?: string) => {
+        if (sessionId && sessionId !== this.activeSessionIdOrNull()) return;
+        const text = (params.args ?? [])
+          .map((a) => (a.value !== undefined ? String(a.value) : String(a.description ?? '')))
+          .join(' ')
+          .trim();
+        pushRing(this.consoleLogs, {
+          level: String(params.type ?? 'log'),
+          text,
+          timestamp: new Date().toISOString(),
+        });
+      }
+    );
+
+    cdp.on(
+      'Runtime.exceptionThrown',
+      (
+        params: {
+          exceptionDetails?: {
+            text?: string;
+            url?: string;
+            lineNumber?: number;
+            columnNumber?: number;
+            exception?: { description?: string };
+          };
+        },
+        sessionId?: string
+      ) => {
+        if (sessionId && sessionId !== this.activeSessionIdOrNull()) return;
+        const det = params.exceptionDetails;
+        pushRing(this.pageErrors, {
+          message: String(det?.exception?.description ?? det?.text ?? 'Uncaught exception'),
+          url: det?.url,
+          line: det?.lineNumber,
+          column: det?.columnNumber,
+          timestamp: new Date().toISOString(),
+        });
+      }
+    );
+
+    cdp.on('Network.requestWillBeSent', (params: { requestId?: string }, sessionId?: string) => {
+      if (sessionId && sessionId !== this.activeSessionIdOrNull()) return;
+      if (params.requestId) {
+        this.pendingRequests.set(params.requestId, Date.now());
+      }
+    });
+
+    cdp.on('Network.loadingFinished', (params: { requestId?: string }) => {
+      if (params.requestId) this.pendingRequests.delete(params.requestId);
+    });
+
+    cdp.on('Network.loadingFailed', (params: { requestId?: string }) => {
+      if (params.requestId) this.pendingRequests.delete(params.requestId);
+    });
+
+    cdp.on(
+      'Network.responseReceived',
+      (
+        params: {
+          requestId?: string;
+          type?: string;
+          response?: { url?: string; status?: number };
+        },
+        sessionId?: string
+      ) => {
+        if (sessionId && sessionId !== this.activeSessionIdOrNull()) return;
+        pushRing(this.networkLog, {
+          requestId: String(params.requestId ?? ''),
+          url: String(params.response?.url ?? ''),
+          status: Number(params.response?.status ?? 0),
+          type: String(params.type ?? 'Other'),
+          timestamp: new Date().toISOString(),
+        });
+      }
+    );
   }
 
   private async refreshTargets(): Promise<void> {
@@ -306,6 +504,7 @@ export class HumanBrowserController {
         cdp.send('DOM.enable', {}, sessionId),
         cdp.send('Runtime.enable', {}, sessionId),
         cdp.send('Accessibility.enable', {}, sessionId),
+        cdp.send('Network.enable', {}, sessionId),
       ]);
       await cdp.send(
         'Page.addScriptToEvaluateOnNewDocument',
@@ -318,6 +517,23 @@ export class HumanBrowserController {
     }
   }
 
+  private async ensureIframeSessionReady(sessionId: string): Promise<void> {
+    if (this.configuredIframeSessions.has(sessionId)) return;
+    this.configuredIframeSessions.add(sessionId);
+
+    const cdp = this.requireCdp();
+    try {
+      await Promise.all([
+        cdp.send('Page.enable', {}, sessionId),
+        cdp.send('DOM.enable', {}, sessionId),
+        cdp.send('Runtime.enable', {}, sessionId),
+        cdp.send('Accessibility.enable', {}, sessionId),
+      ]);
+    } catch {
+      this.configuredIframeSessions.delete(sessionId);
+    }
+  }
+
   private async injectOrSyncOverlay(sessionId: string): Promise<void> {
     const cdp = this.requireCdp();
     try {
@@ -327,7 +543,7 @@ export class HumanBrowserController {
         sessionId
       );
     } catch {
-      // Page may be transitioning across navigations; load event will retry
+      // Transient navigation race
     }
   }
 
@@ -367,6 +583,7 @@ export class HumanBrowserController {
     await this.ensureSessionReady(target.sessionId);
 
     const cdp = this.requireCdp();
+    this.pendingRequests.clear();
     await this.syncOverlayState(target.sessionId, { mode: 'moving', label: 'Opening page...' });
 
     const navPromise = this.waitForPageSettle(target.sessionId, 12_000);
@@ -407,7 +624,7 @@ export class HumanBrowserController {
 
       const onLoad = (_p: unknown, sid?: string) => {
         if (sid === sessionId) {
-          setTimeout(done, 150);
+          setTimeout(done, 140);
         }
       };
 
@@ -415,8 +632,7 @@ export class HumanBrowserController {
       cdp.on('Page.loadEventFired', onLoad);
     });
 
-    // Also wait briefly for document.readyState !== 'loading'
-    const deadline = Date.now() + 2500;
+    const deadline = Date.now() + 2200;
     while (Date.now() < deadline) {
       try {
         const res = await cdp.send<{ result?: { value?: string } }>(
@@ -430,15 +646,33 @@ export class HumanBrowserController {
       } catch {
         // transient
       }
-      await sleep(80);
+      await sleep(70);
+    }
+
+    // Wait briefly for short-lived initial XHR/fetch requests to settle (ignoring long-polling)
+    const netDeadline = Date.now() + 900;
+    while (Date.now() < netDeadline) {
+      const now = Date.now();
+      const activeRecent = Array.from(this.pendingRequests.values()).filter((t) => now - t < 3500);
+      if (activeRecent.length === 0) break;
+      await sleep(70);
     }
   }
 
-  /** Captures an interactive accessibility snapshot and refreshes `@eN` target mappings. */
+  /** Captures an interactive accessibility snapshot across the active tab and attached iframes. */
   async snapshot(options: { includeContext?: boolean } = {}): Promise<SnapshotResult> {
     const target = this.ensureActiveTarget();
     await this.ensureSessionReady(target.sessionId);
-    const snap = await captureAccessibilitySnapshot(this.requireCdp(), target.sessionId, options);
+
+    const activeIframes = Array.from(this.iframeTargets.values());
+    for (const f of activeIframes) {
+      await this.ensureIframeSessionReady(f.sessionId);
+    }
+
+    const snap = await captureAccessibilitySnapshot(this.requireCdp(), target.sessionId, {
+      includeContext: options.includeContext,
+      iframeSessions: activeIframes,
+    });
     this.lastSnapshot = snap.elements;
     target.url = snap.url;
     target.title = snap.title;
@@ -486,16 +720,52 @@ export class HumanBrowserController {
     return pathPlan.target;
   }
 
-  /** Resolves a target (`@e2`, CSS selector, or accessible text) to a RemoteObject ID + bounding box. */
-  private async resolveTargetElement(
-    sessionId: string,
-    targetExpr: string
-  ): Promise<{ objectId: string; displayName: string; metrics: ElementBoxMetrics }> {
+  private async getOopifOffset(mainSessionId: string, frameSessionId: string): Promise<Point> {
+    if (frameSessionId === mainSessionId) {
+      return { x: 0, y: 0 };
+    }
     const cdp = this.requireCdp();
+    try {
+      const treeRes = await cdp.send<{ frameTree?: { frame?: { id?: string } } }>(
+        'Page.getFrameTree',
+        {},
+        frameSessionId
+      );
+      const frameId = treeRes.frameTree?.frame?.id;
+      if (!frameId) return { x: 0, y: 0 };
+
+      const ownerRes = await cdp.send<{ backendNodeId?: number }>(
+        'DOM.getFrameOwner',
+        { frameId },
+        mainSessionId
+      );
+      if (!ownerRes.backendNodeId) return { x: 0, y: 0 };
+
+      const resolved = await cdp.send<{ object?: { objectId?: string } }>(
+        'DOM.resolveNode',
+        { backendNodeId: ownerRes.backendNodeId },
+        mainSessionId
+      );
+      if (!resolved.object?.objectId) return { x: 0, y: 0 };
+
+      const ownerMetrics = await this.measureRawObject(mainSessionId, resolved.object.objectId);
+      return { x: ownerMetrics.rect.x, y: ownerMetrics.rect.y };
+    } catch {
+      return { x: 0, y: 0 };
+    }
+  }
+
+  /** Resolves `@eN`, CSS selector, or visible text/label into a live element and viewport box. */
+  private async resolveTargetElement(
+    mainSessionId: string,
+    targetExpr: string
+  ): Promise<ResolvedTarget> {
+    const cdp = this.requireCdp();
+    let targetSessionId = mainSessionId;
     let objectId: string | undefined;
+    let backendNodeId: number | undefined;
     let displayName = targetExpr;
 
-    // 1. Check cached snapshot or refresh snapshot if needed for @eN or semantic label
     const isCssExplicit = targetExpr.startsWith('css:');
     if (!isCssExplicit) {
       if (/^@?e\d+$/i.test(targetExpr.trim())) {
@@ -506,22 +776,25 @@ export class HumanBrowserController {
           );
         }
         displayName = matched.name || matched.role;
+        targetSessionId = matched.frameSessionId ?? mainSessionId;
+        backendNodeId = matched.backendDOMNodeId;
         const resolved = await cdp.send<{ object?: { objectId?: string } }>(
           'DOM.resolveNode',
           { backendNodeId: matched.backendDOMNodeId },
-          sessionId
+          targetSessionId
         );
         objectId = resolved.object?.objectId;
       } else {
-        // Try current snapshot first, otherwise refresh snapshot and match
         let matched = matchSnapshotElement(this.lastSnapshot, targetExpr);
         if (matched) {
           displayName = matched.name || matched.role;
+          targetSessionId = matched.frameSessionId ?? mainSessionId;
+          backendNodeId = matched.backendDOMNodeId;
           try {
             const resolved = await cdp.send<{ object?: { objectId?: string } }>(
               'DOM.resolveNode',
               { backendNodeId: matched.backendDOMNodeId },
-              sessionId
+              targetSessionId
             );
             objectId = resolved.object?.objectId;
           } catch {
@@ -529,15 +802,16 @@ export class HumanBrowserController {
           }
         }
         if (!objectId) {
-          const fresh = await captureAccessibilitySnapshot(cdp, sessionId);
-          this.lastSnapshot = fresh.elements;
+          const fresh = await this.snapshot();
           matched = matchSnapshotElement(fresh.elements, targetExpr);
           if (matched) {
             displayName = matched.name || matched.role;
+            targetSessionId = matched.frameSessionId ?? mainSessionId;
+            backendNodeId = matched.backendDOMNodeId;
             const resolved = await cdp.send<{ object?: { objectId?: string } }>(
               'DOM.resolveNode',
               { backendNodeId: matched.backendDOMNodeId },
-              sessionId
+              targetSessionId
             );
             objectId = resolved.object?.objectId;
           }
@@ -545,58 +819,104 @@ export class HumanBrowserController {
       }
     }
 
-    // 2. CSS selector or DOM attribute fallback
+    // Fallback: CSS selector or DOM attribute search across main session and attached iframes
     if (!objectId) {
       const cssSelector = isCssExplicit ? targetExpr.slice(4).trim() : targetExpr;
-      const evalRes = await cdp.send<{ result?: { objectId?: string } }>(
-        'Runtime.evaluate',
-        {
-          expression: `(() => {
-            const q = ${JSON.stringify(cssSelector)};
-            const explicitCss = ${JSON.stringify(isCssExplicit)};
-            if (explicitCss || /^[#.\[]/.test(q)) {
-              try {
-                const el = document.querySelector(q);
-                if (el) return el;
-              } catch {}
-            }
-            const lower = q.toLowerCase();
-            const candidates = Array.from(document.querySelectorAll(
-              'a, button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="combobox"], [tabindex]'
-            ));
-            return candidates.find((el) => {
-              const style = getComputedStyle(el);
-              if (style.visibility === 'hidden' || style.display === 'none') return false;
-              const texts = [
-                el.getAttribute('aria-label'),
-                el.getAttribute('placeholder'),
-                el.getAttribute('title'),
-                el.getAttribute('alt'),
-                el.innerText,
-                el.value
-              ].filter(Boolean).map((s) => String(s).trim().toLowerCase());
-              return texts.some((t) => t === lower || t.includes(lower));
-            }) || null;
-          })()`,
-        },
-        sessionId
-      );
-      objectId = evalRes.result?.objectId;
+      const sessionsToSearch = [
+        mainSessionId,
+        ...Array.from(this.iframeTargets.values()).map((f) => f.sessionId),
+      ];
+
+      for (const sid of sessionsToSearch) {
+        try {
+          const evalRes = await cdp.send<{ result?: { objectId?: string } }>(
+            'Runtime.evaluate',
+            {
+              expression: `(() => {
+                const q = ${JSON.stringify(cssSelector)};
+                const explicitCss = ${JSON.stringify(isCssExplicit)};
+                const collectDocs = (rootDoc) => {
+                  const docs = [rootDoc];
+                  for (const fr of Array.from(rootDoc.querySelectorAll('iframe'))) {
+                    try {
+                      if (fr.contentDocument) docs.push(...collectDocs(fr.contentDocument));
+                    } catch {}
+                  }
+                  return docs;
+                };
+                const docs = collectDocs(document);
+                if (explicitCss || /^[#.\[]/.test(q)) {
+                  for (const doc of docs) {
+                    try {
+                      const el = doc.querySelector(q);
+                      if (el) return el;
+                    } catch {}
+                  }
+                }
+                const lower = q.toLowerCase();
+                const selector = 'a, button, input, textarea, select, [role], [aria-label], [placeholder], [title], [data-testid], [draggable="true"], [tabindex]';
+                const matches = [];
+                for (const doc of docs) {
+                  for (const el of Array.from(doc.querySelectorAll(selector))) {
+                    const style = doc.defaultView ? doc.defaultView.getComputedStyle(el) : getComputedStyle(el);
+                    if (style.visibility === 'hidden' || style.display === 'none') continue;
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) continue;
+                    const texts = [
+                      el.getAttribute('aria-label'),
+                      el.getAttribute('placeholder'),
+                      el.getAttribute('title'),
+                      el.getAttribute('alt'),
+                      el.getAttribute('data-testid'),
+                      el.innerText,
+                      el.value
+                    ].filter(Boolean).map((s) => String(s).trim().toLowerCase());
+                    if (texts.some((t) => t === lower)) return el;
+                    if (texts.some((t) => t.includes(lower))) matches.push(el);
+                  }
+                }
+                return matches[0] || null;
+              })()`,
+            },
+            sid
+          );
+          if (evalRes.result?.objectId) {
+            objectId = evalRes.result.objectId;
+            targetSessionId = sid;
+            break;
+          }
+        } catch {
+          // ignore inaccessible frame
+        }
+      }
     }
 
     if (!objectId) {
       throw new Error(`Could not locate target element: ${targetExpr}`);
     }
 
-    const metrics = await this.measureObject(sessionId, objectId);
+    if (!backendNodeId) {
+      try {
+        const desc = await cdp.send<{ node?: { backendNodeId?: number } }>(
+          'DOM.describeNode',
+          { objectId },
+          targetSessionId
+        );
+        backendNodeId = desc.node?.backendNodeId;
+      } catch {
+        // optional
+      }
+    }
+
+    const metrics = await this.measureObject(targetSessionId, objectId, mainSessionId);
     if (!metrics.found || !metrics.visible) {
       throw new Error(`Target element ${targetExpr} is not visible on the page.`);
     }
 
-    return { objectId, displayName, metrics };
+    return { objectId, backendNodeId, sessionId: targetSessionId, displayName, metrics };
   }
 
-  private async measureObject(sessionId: string, objectId: string): Promise<ElementBoxMetrics> {
+  private async measureRawObject(sessionId: string, objectId: string): Promise<ElementBoxMetrics> {
     const cdp = this.requireCdp();
     const res = await cdp.send<{ result?: { value?: ElementBoxMetrics } }>(
       'Runtime.callFunctionOn',
@@ -604,22 +924,47 @@ export class HumanBrowserController {
         objectId,
         functionDeclaration: `function() {
           if (!this || !this.getBoundingClientRect) {
-            return { found: false, visible: false, rect: { x: 0, y: 0, width: 0, height: 0 }, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, tagName: '', isEditable: false };
+            return { found: false, visible: false, rect: { x: 0, y: 0, width: 0, height: 0 }, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, tagName: '', inputType: '', isEditable: false };
           }
           const style = getComputedStyle(this);
           const rects = this.getClientRects ? this.getClientRects() : [];
           const box = (rects.length > 0 && rects[0].width > 1 && rects[0].height > 1) ? rects[0] : this.getBoundingClientRect();
+
+          // Offset coordinates through any same-origin parent iframe elements up to top window
+          let offX = 0;
+          let offY = 0;
+          let win = this.ownerDocument && this.ownerDocument.defaultView;
+          while (win && win !== win.top && win.frameElement) {
+            const fRect = win.frameElement.getBoundingClientRect();
+            offX += fRect.left;
+            offY += fRect.top;
+            win = win.parent;
+          }
+
+          const topWin = (this.ownerDocument && this.ownerDocument.defaultView && this.ownerDocument.defaultView.top) || window;
           const visible = style.display !== 'none' && style.visibility !== 'hidden' && box.width > 0 && box.height > 0;
           const tag = (this.tagName || '').toLowerCase();
+          const inputType = (this.type || '').toLowerCase();
           const isEditable = tag === 'input' || tag === 'textarea' || this.isContentEditable === true;
+          const ariaChecked = this.getAttribute && this.getAttribute('aria-checked');
+          const checked = typeof this.checked === 'boolean'
+            ? this.checked
+            : ariaChecked === 'true'
+              ? true
+              : ariaChecked === 'false'
+                ? false
+                : undefined;
+
           return {
             found: true,
             visible,
-            rect: { x: box.left, y: box.top, width: box.width, height: box.height },
-            viewportWidth: window.innerWidth || 1280,
-            viewportHeight: window.innerHeight || 800,
+            rect: { x: box.left + offX, y: box.top + offY, width: box.width, height: box.height },
+            viewportWidth: topWin.innerWidth || 1280,
+            viewportHeight: topWin.innerHeight || 800,
             tagName: tag,
-            isEditable
+            inputType,
+            isEditable,
+            ...(checked !== undefined ? { checked } : {})
           };
         }`,
         returnByValue: true,
@@ -635,19 +980,43 @@ export class HumanBrowserController {
         viewportWidth: 1280,
         viewportHeight: 800,
         tagName: '',
+        inputType: '',
         isEditable: false,
       }
     );
   }
 
+  private async measureObject(
+    targetSessionId: string,
+    objectId: string,
+    mainSessionId: string
+  ): Promise<ElementBoxMetrics> {
+    const raw = await this.measureRawObject(targetSessionId, objectId);
+    if (!raw.found || targetSessionId === mainSessionId) {
+      return raw;
+    }
+    const offset = await this.getOopifOffset(mainSessionId, targetSessionId);
+    const vp = await this.getViewportSize(mainSessionId);
+    return {
+      ...raw,
+      rect: {
+        x: raw.rect.x + offset.x,
+        y: raw.rect.y + offset.y,
+        width: raw.rect.width,
+        height: raw.rect.height,
+      },
+      viewportWidth: vp.width,
+      viewportHeight: vp.height,
+    };
+  }
+
   /** Smoothly scrolls the page with real mouse wheel events until the target rect fits comfortably inside the viewport. */
   private async ensureVisibleWithHumanScroll(
-    sessionId: string,
-    objectId: string,
-    initialMetrics: ElementBoxMetrics,
+    mainSessionId: string,
+    resolved: ResolvedTarget,
     speed: number
   ): Promise<ElementBoxMetrics> {
-    let metrics = initialMetrics;
+    let metrics = resolved.metrics;
 
     for (let attempt = 0; attempt < 6; attempt++) {
       const margin = 36;
@@ -661,7 +1030,6 @@ export class HumanBrowserController {
       const deltaY = Math.round(metrics.rect.y + metrics.rect.height / 2 - desiredY);
       if (Math.abs(deltaY) < 8) return metrics;
 
-      // Ensure cursor is comfortably inside viewport before wheeling
       const safeWheelPos: Point = {
         x: Math.max(80, Math.min(metrics.viewportWidth - 80, this.cursor.x)),
         y: Math.max(80, Math.min(metrics.viewportHeight - 80, this.cursor.y)),
@@ -670,9 +1038,9 @@ export class HumanBrowserController {
         await this.moveCursorTo(safeWheelPos.x, safeWheelPos.y, { speed: speed * 1.25 });
       }
 
-      await this.dispatchWheelBurst(sessionId, deltaY, 0, speed);
+      await this.dispatchWheelBurst(mainSessionId, deltaY, 0, speed);
       await sleep(Math.round(70 / speed));
-      metrics = await this.measureObject(sessionId, objectId);
+      metrics = await this.measureObject(resolved.sessionId, resolved.objectId, mainSessionId);
     }
 
     return metrics;
@@ -742,8 +1110,7 @@ export class HumanBrowserController {
       const resolved = await this.resolveTargetElement(target.sessionId, targetExpr);
       const visibleMetrics = await this.ensureVisibleWithHumanScroll(
         target.sessionId,
-        resolved.objectId,
-        resolved.metrics,
+        resolved,
         speed
       );
 
@@ -757,7 +1124,6 @@ export class HumanBrowserController {
       });
     }
 
-    // Brief human pre-click settle hover
     await sleep(Math.max(25, Math.round((45 + prng() * 55) / speed)));
 
     const knownTargetIds = new Set(this.targets.keys());
@@ -770,6 +1136,7 @@ export class HumanBrowserController {
           x: point.x,
           y: point.y,
           button,
+          buttons: button === 'left' ? 1 : button === 'right' ? 2 : 4,
           clickCount: c,
           pointerType: 'mouse',
         },
@@ -788,6 +1155,7 @@ export class HumanBrowserController {
           x: point.x,
           y: point.y,
           button,
+          buttons: 0,
           clickCount: c,
           pointerType: 'mouse',
         },
@@ -799,7 +1167,6 @@ export class HumanBrowserController {
       }
     }
 
-    // Allow navigation or popup tab opening triggered by click to settle briefly
     await sleep(220);
     await this.refreshTargets();
     for (const [tid, rec] of this.targets.entries()) {
@@ -819,6 +1186,97 @@ export class HumanBrowserController {
     active.url = meta.url;
     active.title = meta.title;
     return { clicked: labelText, point, url: meta.url };
+  }
+
+  /** Visibly drags from `sourceExpr` to `targetExpr` while holding left mouse button. */
+  async drag(
+    sourceExpr: string,
+    targetExpr: string,
+    options: { speed?: number; seed?: number } = {}
+  ): Promise<{ from: Point; to: Point }> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    const speed = options.speed ?? this.defaultSpeed;
+    const prng = createPrng(options.seed);
+    const cdp = this.requireCdp();
+
+    const resolvePoint = async (expr: string): Promise<{ pt: Point; width: number }> => {
+      const c = parseCoordinateTarget(expr);
+      if (c) return { pt: c, width: 40 };
+      const res = await this.resolveTargetElement(target.sessionId, expr);
+      const vis = await this.ensureVisibleWithHumanScroll(target.sessionId, res, speed);
+      return { pt: pickHumanTargetPoint(vis.rect, prng), width: vis.rect.width };
+    };
+
+    const src = await resolvePoint(sourceExpr);
+    const startPt = await this.moveCursorTo(src.pt.x, src.pt.y, {
+      speed,
+      seed: options.seed,
+      targetWidth: src.width,
+      label: 'Drag start',
+    });
+
+    await sleep(Math.max(30, Math.round(70 / speed)));
+    await cdp.send(
+      'Input.dispatchMouseEvent',
+      {
+        type: 'mousePressed',
+        x: startPt.x,
+        y: startPt.y,
+        button: 'left',
+        buttons: 1,
+        clickCount: 1,
+        pointerType: 'mouse',
+      },
+      target.sessionId
+    );
+    await this.syncOverlayState(target.sessionId, { mode: 'dragging', label: 'Dragging...' });
+    await sleep(Math.max(40, Math.round(90 / speed)));
+
+    const dst = await resolvePoint(targetExpr);
+    const viewport = await this.getViewportSize(target.sessionId);
+    const pathPlan = generateHumanPath(startPt, dst.pt, {
+      speed,
+      seed: options.seed,
+      targetWidth: dst.width,
+      viewport,
+    });
+
+    for (const step of pathPlan.points) {
+      await cdp.send(
+        'Input.dispatchMouseEvent',
+        {
+          type: 'mouseMoved',
+          x: step.x,
+          y: step.y,
+          button: 'left',
+          buttons: 1,
+          pointerType: 'mouse',
+        },
+        target.sessionId
+      );
+      this.cursor.x = step.x;
+      this.cursor.y = step.y;
+      if (step.delayMs > 0) await sleep(step.delayMs);
+    }
+
+    await sleep(Math.max(35, Math.round(75 / speed)));
+    await cdp.send(
+      'Input.dispatchMouseEvent',
+      {
+        type: 'mouseReleased',
+        x: pathPlan.target.x,
+        y: pathPlan.target.y,
+        button: 'left',
+        buttons: 0,
+        clickCount: 1,
+        pointerType: 'mouse',
+      },
+      target.sessionId
+    );
+
+    await this.syncOverlayState(target.sessionId, { mode: 'idle', label: '' });
+    return { from: startPt, to: pathPlan.target };
   }
 
   /** Smoothly hovers the visible glowing cursor over `target`. */
@@ -842,8 +1300,7 @@ export class HumanBrowserController {
     const resolved = await this.resolveTargetElement(target.sessionId, targetExpr);
     const visibleMetrics = await this.ensureVisibleWithHumanScroll(
       target.sessionId,
-      resolved.objectId,
-      resolved.metrics,
+      resolved,
       speed
     );
     const aim = pickHumanTargetPoint(visibleMetrics.rect, prng);
@@ -903,6 +1360,286 @@ export class HumanBrowserController {
     return { typed: text, target: clickRes.clicked, url: meta.url };
   }
 
+  /** Visibly selects option(s) on a native `<select>` or custom ARIA combobox/listbox. */
+  async select(
+    targetExpr: string,
+    values: string[],
+    options: { by?: 'value' | 'label' | 'auto'; speed?: number } = {}
+  ): Promise<{ selected: string[]; target: string }> {
+    if (values.length === 0) {
+      throw new Error('At least one option value or label is required.');
+    }
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    const speed = options.speed ?? this.defaultSpeed;
+    const by = options.by ?? 'auto';
+    const cdp = this.requireCdp();
+
+    const resolved = await this.resolveTargetElement(target.sessionId, targetExpr);
+    await this.click(targetExpr, { speed, label: 'Selecting option...' });
+
+    if (resolved.metrics.tagName === 'select') {
+      const selectRes = await cdp.send<{ result?: { value?: { ok: boolean; selected: string[]; error?: string } } }>(
+        'Runtime.callFunctionOn',
+        {
+          objectId: resolved.objectId,
+          functionDeclaration: `function(wanted, mode) {
+            const opts = Array.from(this.options || []);
+            const matches = [];
+            for (const o of opts) o.selected = false;
+            for (const w of wanted) {
+              const lower = String(w).trim().toLowerCase();
+              const found = opts.find((o) => {
+                const v = String(o.value).trim().toLowerCase();
+                const l = String(o.textContent || o.label || '').trim().toLowerCase();
+                if (mode === 'value') return v === lower;
+                if (mode === 'label') return l === lower || l.includes(lower);
+                return v === lower || l === lower || l.includes(lower);
+              });
+              if (found) {
+                found.selected = true;
+                matches.push(found.value);
+              }
+            }
+            if (matches.length === 0) {
+              return { ok: false, selected: [], error: 'No matching option found for ' + wanted.join(', ') };
+            }
+            this.dispatchEvent(new Event('input', { bubbles: true }));
+            this.dispatchEvent(new Event('change', { bubbles: true }));
+            return { ok: true, selected: matches };
+          }`,
+          arguments: [{ value: values }, { value: by }],
+          returnByValue: true,
+        },
+        resolved.sessionId
+      );
+
+      // Dismiss native dropdown overlay if open
+      await pressHumanKey(cdp, target.sessionId, 'Escape', speed).catch(() => {});
+      const out = selectRes.result?.value;
+      if (!out?.ok) {
+        throw new Error(out?.error ?? `Failed to select ${values.join(', ')}`);
+      }
+      return { selected: out.selected, target: resolved.displayName };
+    }
+
+    // Custom ARIA combobox/listbox: locate rendered option and visibly click it
+    await sleep(Math.round(160 / speed));
+    const wanted = values[0];
+    const snap = await this.snapshot();
+    const optionMatch = snap.elements.find(
+      (e) =>
+        (e.role === 'option' || e.role === 'menuitem') &&
+        (e.name.toLowerCase() === wanted.toLowerCase() ||
+          e.name.toLowerCase().includes(wanted.toLowerCase()))
+    );
+    if (optionMatch) {
+      await this.click(optionMatch.ref, { speed, label: `Option: ${wanted.slice(0, 18)}` });
+      return { selected: [optionMatch.name || wanted], target: resolved.displayName };
+    }
+
+    await this.click(wanted, { speed });
+    return { selected: [wanted], target: resolved.displayName };
+  }
+
+  /** Visibly checks or unchecks a checkbox/switch/radio element only if its current state differs. */
+  async setChecked(
+    targetExpr: string,
+    desired: boolean,
+    options: { speed?: number } = {}
+  ): Promise<{ changed: boolean; checked: boolean; target: string }> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    const speed = options.speed ?? this.defaultSpeed;
+
+    const resolved = await this.resolveTargetElement(target.sessionId, targetExpr);
+    if (resolved.metrics.checked === desired) {
+      await this.hover(targetExpr, { speed, label: desired ? 'Already checked' : 'Already unchecked' });
+      return { changed: false, checked: desired, target: resolved.displayName };
+    }
+
+    await this.click(targetExpr, {
+      speed,
+      label: desired ? 'Checking...' : 'Unchecking...',
+    });
+
+    const after = await this.measureObject(resolved.sessionId, resolved.objectId, target.sessionId);
+    return {
+      changed: true,
+      checked: after.checked ?? desired,
+      target: resolved.displayName,
+    };
+  }
+
+  /**
+   * Uploads local file(s) either directly onto `<input type="file">` or by visibly clicking
+   * a file-upload trigger button while intercepting Chrome's native OS file chooser dialog.
+   */
+  async upload(
+    targetExpr: string,
+    filePaths: string[],
+    options: { speed?: number } = {}
+  ): Promise<{ files: string[]; target: string }> {
+    if (filePaths.length === 0) {
+      throw new Error('At least one file path is required for upload.');
+    }
+    const resolvedFiles = filePaths.map((f) => {
+      const abs = path.resolve(f);
+      if (!fs.existsSync(abs)) {
+        throw new Error(`Upload file not found: ${abs}`);
+      }
+      return abs;
+    });
+
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    const speed = options.speed ?? this.defaultSpeed;
+    const cdp = this.requireCdp();
+
+    const resolved = await this.resolveTargetElement(target.sessionId, targetExpr);
+    if (resolved.metrics.tagName === 'input' && resolved.metrics.inputType === 'file') {
+      if (!resolved.backendNodeId) {
+        throw new Error(`Could not resolve backendNodeId for file input: ${targetExpr}`);
+      }
+      const aim = pickHumanTargetPoint(resolved.metrics.rect);
+      await this.moveCursorTo(aim.x, aim.y, { speed, label: 'Uploading file...' });
+      await cdp.send(
+        'DOM.setFileInputFiles',
+        { backendNodeId: resolved.backendNodeId, files: resolvedFiles },
+        resolved.sessionId
+      );
+      await this.syncOverlayState(target.sessionId, { mode: 'idle', label: '' });
+      return { files: resolvedFiles, target: resolved.displayName };
+    }
+
+    // Intercept OS file chooser, click trigger visibly, and inject files seamlessly
+    let capturedBackendNodeId: number | undefined;
+    const onChooser = (params: { backendNodeId?: number }, sid?: string) => {
+      if (sid === resolved.sessionId || sid === target.sessionId) {
+        capturedBackendNodeId = params.backendNodeId;
+      }
+    };
+
+    await cdp.send('Page.setInterceptFileChooserDialog', { enabled: true }, resolved.sessionId);
+    cdp.on('Page.fileChooserOpened', onChooser);
+    try {
+      await this.click(targetExpr, { speed, label: 'Opening upload...' });
+      const deadline = Date.now() + 2500;
+      while (capturedBackendNodeId === undefined && Date.now() < deadline) {
+        await sleep(50);
+      }
+      if (capturedBackendNodeId === undefined) {
+        throw new Error(`Clicking ${targetExpr} did not open a file chooser.`);
+      }
+      await cdp.send(
+        'DOM.setFileInputFiles',
+        { backendNodeId: capturedBackendNodeId, files: resolvedFiles },
+        resolved.sessionId
+      );
+      return { files: resolvedFiles, target: resolved.displayName };
+    } finally {
+      cdp.off('Page.fileChooserOpened', onChooser);
+      await cdp
+        .send('Page.setInterceptFileChooserDialog', { enabled: false }, resolved.sessionId)
+        .catch(() => {});
+    }
+  }
+
+  /** Handles or inspects JavaScript `alert`/`confirm`/`prompt`/`beforeunload` dialogs. */
+  async handleDialog(
+    action: 'accept' | 'dismiss' | 'status',
+    promptText?: string
+  ): Promise<{
+    pending: DialogInfo | null;
+    history: DialogInfo[];
+    autoDialog: boolean;
+  }> {
+    const target = this.ensureActiveTarget();
+    const cdp = this.requireCdp();
+
+    if (action !== 'status' && this.pendingDialog) {
+      await cdp.send(
+        'Page.handleJavaScriptDialog',
+        {
+          accept: action === 'accept',
+          ...(promptText !== undefined ? { promptText } : {}),
+        },
+        target.sessionId
+      );
+      this.pendingDialog.handled = true;
+      this.pendingDialog.action = action;
+      this.pendingDialog = null;
+    }
+
+    return {
+      pending: this.pendingDialog,
+      history: [...this.dialogs],
+      autoDialog: this.autoDialog,
+    };
+  }
+
+  /** Waits for milliseconds, an element/selector, visible page text, URL glob, or network idle. */
+  async waitFor(options: {
+    ms?: number;
+    target?: string;
+    text?: string;
+    urlGlob?: string;
+    idle?: boolean;
+    timeoutMs?: number;
+  }): Promise<{ waited: string }> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    const timeoutMs = Math.max(200, Math.min(30_000, options.timeoutMs ?? 10_000));
+
+    if (options.idle) {
+      await this.waitForPageSettle(target.sessionId, timeoutMs);
+      return { waited: 'network-idle' };
+    }
+
+    if (options.target) {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        try {
+          await this.resolveTargetElement(target.sessionId, options.target);
+          return { waited: `element:${options.target}` };
+        } catch {
+          await sleep(140);
+        }
+      }
+      throw new Error(`Timed out waiting for element: ${options.target}`);
+    }
+
+    if (options.text) {
+      const deadline = Date.now() + timeoutMs;
+      const needle = options.text.toLowerCase();
+      while (Date.now() < deadline) {
+        const bodyText = String((await this.evalExpression('document.body?.innerText || ""')) ?? '');
+        if (bodyText.toLowerCase().includes(needle)) {
+          return { waited: `text:${options.text}` };
+        }
+        await sleep(140);
+      }
+      throw new Error(`Timed out waiting for text: ${options.text}`);
+    }
+
+    if (options.urlGlob) {
+      const re = globToRegex(options.urlGlob);
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const meta = await this.getPageMeta(target.sessionId);
+        if (re.test(meta.url) || meta.url.includes(options.urlGlob)) {
+          return { waited: `url:${meta.url}` };
+        }
+        await sleep(140);
+      }
+      throw new Error(`Timed out waiting for URL matching: ${options.urlGlob}`);
+    }
+
+    const ms = Math.max(0, Math.min(30_000, options.ms ?? 500));
+    await sleep(ms);
+    return { waited: `${ms}ms` };
+  }
+
   /** High-level human search: opens engine if needed, finds the search box, clicks, types, and submits. */
   async search(
     query: string,
@@ -922,7 +1659,9 @@ export class HumanBrowserController {
 
     const snap = await this.snapshot();
     const candidate = findSearchCandidateInSnapshot(snap.elements);
-    const targetExpr = candidate ? candidate.ref : 'css:input[type="search"], input[name="q"], input[name="search_query"], textarea[name="q"], input[type="text"]';
+    const targetExpr = candidate
+      ? candidate.ref
+      : 'css:input[type="search"], input[name="q"], input[name="search_query"], textarea[name="q"], input[type="text"]';
 
     await this.type(targetExpr, query, { clear: true, submit, speed });
     const updated = this.ensureActiveTarget();
@@ -1086,6 +1825,140 @@ export class HumanBrowserController {
     return this.listTabs();
   }
 
+  /** Extracts text, HTML, value, attribute, URL, or title from the page or a target element. */
+  async getInfo(
+    what: 'text' | 'html' | 'value' | 'attr' | 'url' | 'title',
+    targetExpr?: string,
+    attrName?: string
+  ): Promise<string> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    const cdp = this.requireCdp();
+
+    if (what === 'url' || what === 'title') {
+      const meta = await this.getPageMeta(target.sessionId);
+      return what === 'url' ? meta.url : meta.title;
+    }
+
+    if (!targetExpr) {
+      const expr =
+        what === 'html'
+          ? 'document.documentElement.outerHTML'
+          : 'document.body?.innerText || ""';
+      return String((await this.evalExpression(expr)) ?? '');
+    }
+
+    const resolved = await this.resolveTargetElement(target.sessionId, targetExpr);
+    const res = await cdp.send<{ result?: { value?: unknown } }>(
+      'Runtime.callFunctionOn',
+      {
+        objectId: resolved.objectId,
+        functionDeclaration: `function(kind, attr) {
+          if (kind === 'html') return this.outerHTML || '';
+          if (kind === 'value') return String(this.value ?? '');
+          if (kind === 'attr') return String(this.getAttribute(attr || '') ?? '');
+          return String(this.innerText ?? this.textContent ?? '').trim();
+        }`,
+        arguments: [{ value: what }, { value: attrName ?? '' }],
+        returnByValue: true,
+      },
+      resolved.sessionId
+    );
+    return String(res.result?.value ?? '');
+  }
+
+  /** Moves cursor over `target` and flashes a cyan highlight outline around it. */
+  async highlight(targetExpr: string, durationMs = 1500): Promise<{ highlighted: string; rect: Rect }> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    const cdp = this.requireCdp();
+
+    const resolved = await this.resolveTargetElement(target.sessionId, targetExpr);
+    const vis = await this.ensureVisibleWithHumanScroll(target.sessionId, resolved, this.defaultSpeed);
+    await this.moveCursorTo(
+      vis.rect.x + vis.rect.width * 0.5,
+      vis.rect.y + vis.rect.height * 0.5,
+      { label: `Highlight: ${resolved.displayName.slice(0, 20)}` }
+    );
+
+    await cdp.send(
+      'Runtime.evaluate',
+      {
+        expression: `(() => {
+          document.getElementById('__cbh_highlight__')?.remove();
+          const box = document.createElement('div');
+          box.id = '__cbh_highlight__';
+          box.setAttribute('aria-hidden', 'true');
+          box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483645;border:2px solid #38bdf8;border-radius:6px;background:rgba(56,189,248,0.12);box-shadow:0 0 16px rgba(56,189,248,0.6);left:${vis.rect.x}px;top:${vis.rect.y}px;width:${vis.rect.width}px;height:${vis.rect.height}px;';
+          document.documentElement.appendChild(box);
+          setTimeout(() => box.remove(), ${Math.max(200, Math.min(8000, durationMs))});
+        })()`,
+      },
+      target.sessionId
+    );
+
+    return { highlighted: resolved.displayName, rect: vis.rect };
+  }
+
+  async cookies(
+    op: 'get' | 'set' | 'clear',
+    cookie?: BrowserCookie
+  ): Promise<unknown> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    const cdp = this.requireCdp();
+    if (op === 'get') return { cookies: await getAllCookies(cdp, target.sessionId) };
+    if (op === 'set') {
+      if (!cookie) throw new Error('Cookie payload is required for cookies set.');
+      return { success: await setBrowserCookie(cdp, target.sessionId, cookie) };
+    }
+    await clearAllCookies(cdp, target.sessionId);
+    return { cleared: true };
+  }
+
+  async storage(
+    kind: 'local' | 'session',
+    op: 'get' | 'set' | 'clear',
+    key?: string,
+    value?: string
+  ): Promise<unknown> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    return manageWebStorage(this.requireCdp(), target.sessionId, kind, op, key, value);
+  }
+
+  async saveState(filePath: string): Promise<{ filePath: string; cookieCount: number; originCount: number }> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    return exportBrowserState(this.requireCdp(), target.sessionId, filePath);
+  }
+
+  async loadState(filePath: string): Promise<{ filePath: string; cookieCount: number; originRestored: boolean }> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    return importBrowserState(this.requireCdp(), target.sessionId, filePath);
+  }
+
+  getConsoleLogs(clear = false): ConsoleEntry[] {
+    const copy = [...this.consoleLogs];
+    if (clear) this.consoleLogs = [];
+    return copy;
+  }
+
+  getPageErrors(clear = false): ErrorEntry[] {
+    const copy = [...this.pageErrors];
+    if (clear) this.pageErrors = [];
+    return copy;
+  }
+
+  getNetworkLog(clear = false, filter?: string): NetworkEntry[] {
+    const filtered = filter
+      ? this.networkLog.filter((n) => n.url.toLowerCase().includes(filter.toLowerCase()))
+      : [...this.networkLog];
+    if (clear) this.networkLog = [];
+    return filtered;
+  }
+
   /** Captures a PNG screenshot (optionally annotating `@eN` boxes while keeping the glowing cursor visible). */
   async screenshot(options: { filePath?: string; annotate?: boolean; fullPage?: boolean } = {}): Promise<{
     base64: string;
@@ -1139,14 +2012,15 @@ export class HumanBrowserController {
     const boxes: Array<{ ref: string; rect: Rect }> = [];
 
     for (const el of elements) {
+      const elSession = el.frameSessionId ?? sessionId;
       try {
         const res = await cdp.send<{ object?: { objectId?: string } }>(
           'DOM.resolveNode',
           { backendNodeId: el.backendDOMNodeId },
-          sessionId
+          elSession
         );
         if (!res.object?.objectId) continue;
-        const m = await this.measureObject(sessionId, res.object.objectId);
+        const m = await this.measureObject(elSession, res.object.objectId, sessionId);
         if (
           m.found &&
           m.visible &&
@@ -1185,7 +2059,7 @@ export class HumanBrowserController {
     );
   }
 
-  /** Evaluates read-only JS inspection expressions on the active page. */
+  /** Evaluates JS expressions on the active page. */
   async evalExpression(expression: string): Promise<unknown> {
     const target = this.ensureActiveTarget();
     const res = await this.requireCdp().send<{
@@ -1249,7 +2123,9 @@ export class HumanBrowserController {
 
     this.chromeProcess = null;
     this.targets.clear();
+    this.iframeTargets.clear();
     this.configuredSessions.clear();
+    this.configuredIframeSessions.clear();
     this.activeTargetId = null;
   }
 }

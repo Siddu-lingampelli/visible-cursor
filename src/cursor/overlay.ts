@@ -112,7 +112,8 @@ export function buildCursorOverlayScript(initialState: CursorState): string {
           drop-shadow(0 0 20px rgba(56, 189, 248, 0.95))
           drop-shadow(0 1px 3px rgba(0, 0, 0, 0.8));
       }
-      .cbh-cursor-wrap.typing .cbh-arrow {
+      .cbh-cursor-wrap.typing .cbh-arrow,
+      .cbh-cursor-wrap.dragging .cbh-arrow {
         filter:
           drop-shadow(0 0 8px rgba(34, 211, 238, 1))
           drop-shadow(0 0 18px rgba(59, 130, 246, 0.8))
@@ -210,6 +211,7 @@ export function buildCursorOverlayScript(initialState: CursorState): string {
     pointerEl.style.opacity = state.visible ? '1' : '0';
     pointerEl.classList.toggle('pressed', Boolean(state.pressed));
     pointerEl.classList.toggle('typing', state.mode === 'typing');
+    pointerEl.classList.toggle('dragging', state.mode === 'dragging');
 
     if (badgeEl) {
       if (state.label) {

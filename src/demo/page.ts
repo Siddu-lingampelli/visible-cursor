@@ -1,5 +1,43 @@
 import http from 'node:http';
 
+const IFRAME_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body {
+      margin: 0;
+      padding: 14px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #0f172a;
+      color: #e2e8f0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    button {
+      background: #0ea5e9;
+      color: #082f49;
+      border: 0;
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <span id="frame-status">Embedded iframe ready</span>
+  <button id="frame-btn" type="button">Iframe Action</button>
+  <script>
+    document.getElementById('frame-btn').addEventListener('click', () => {
+      document.getElementById('frame-status').textContent = 'Iframe button clicked!';
+      window.parent.postMessage({ type: 'iframe-clicked' }, '*');
+    });
+  </script>
+</body>
+</html>`;
+
 const DEMO_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -21,22 +59,12 @@ const DEMO_HTML = `<!doctype html>
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background: radial-gradient(circle at top, #132242 0%, var(--bg) 60%);
       color: var(--text);
-      min-height: 1800px;
-      padding: 40px 24px 120px;
+      min-height: 1900px;
+      padding: 36px 24px 120px;
     }
-    .wrap {
-      max-width: 820px;
-      margin: 0 auto;
-    }
-    h1 {
-      margin: 0 0 8px;
-      font-size: 28px;
-      letter-spacing: -0.02em;
-    }
-    p.sub {
-      margin: 0 0 28px;
-      color: var(--muted);
-    }
+    .wrap { max-width: 860px; margin: 0 auto; }
+    h1 { margin: 0 0 8px; font-size: 28px; letter-spacing: -0.02em; }
+    p.sub { margin: 0 0 24px; color: var(--muted); }
     .search-box {
       display: flex;
       gap: 10px;
@@ -46,18 +74,17 @@ const DEMO_HTML = `<!doctype html>
       border-radius: 14px;
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
     }
-    input[type="search"] {
-      flex: 1;
+    input[type="search"], select {
       background: #091020;
       border: 1px solid #304266;
       border-radius: 10px;
       color: var(--text);
-      padding: 12px 14px;
-      font-size: 16px;
+      padding: 10px 14px;
+      font-size: 15px;
       outline: none;
-      transition: border-color 150ms ease, box-shadow 150ms ease;
     }
-    input[type="search"]:focus {
+    input[type="search"] { flex: 1; }
+    input[type="search"]:focus, select:focus {
       border-color: var(--accent);
       box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.25);
     }
@@ -66,20 +93,16 @@ const DEMO_HTML = `<!doctype html>
       color: #fff;
       border: 0;
       border-radius: 10px;
-      padding: 12px 20px;
-      font-size: 15px;
+      padding: 10px 18px;
+      font-size: 14px;
       font-weight: 600;
       cursor: pointer;
       transition: background 150ms ease, transform 80ms ease;
     }
-    button:hover {
-      background: #0ea5e9;
-    }
-    button:active {
-      transform: scale(0.97);
-    }
+    button:hover { background: #0ea5e9; }
+    button:active { transform: scale(0.97); }
     .status {
-      margin: 18px 0;
+      margin: 16px 0;
       padding: 12px 16px;
       border-radius: 10px;
       border: 1px solid var(--border);
@@ -87,38 +110,61 @@ const DEMO_HTML = `<!doctype html>
       color: #bae6fd;
       min-height: 44px;
     }
-    .results {
+    .controls {
       display: grid;
-      gap: 14px;
-      margin-top: 24px;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 12px;
+      margin: 16px 0;
     }
     .card {
-      padding: 18px;
+      padding: 16px;
       border-radius: 12px;
       border: 1px solid var(--border);
       background: var(--card);
-      transition: border-color 150ms ease, transform 150ms ease;
+      transition: border-color 150ms ease;
     }
-    .card:hover {
-      border-color: var(--accent);
-      transform: translateY(-2px);
+    .card:hover { border-color: var(--accent); }
+    .drag-row { display: flex; gap: 16px; align-items: center; margin-top: 12px; }
+    .drag-box {
+      padding: 12px 18px;
+      border-radius: 10px;
+      background: #1d4ed8;
+      color: #fff;
+      font-weight: 600;
+      user-select: none;
+      cursor: grab;
+    }
+    .drop-zone {
+      flex: 1;
+      padding: 14px;
+      border: 2px dashed #38bdf8;
+      border-radius: 10px;
+      text-align: center;
+      color: #bae6fd;
+    }
+    iframe {
+      width: 100%;
+      height: 68px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      margin-top: 14px;
     }
     .spacer {
-      height: 520px;
+      height: 460px;
       display: flex;
       align-items: center;
       justify-content: center;
       color: var(--muted);
       border: 1px dashed var(--border);
       border-radius: 12px;
-      margin: 36px 0;
+      margin: 28px 0;
     }
   </style>
 </head>
 <body>
   <div class="wrap">
     <h1>cursor-browser-human</h1>
-    <p class="sub">Watch the glowing cursor glide, focus, type letter-by-letter, scroll, and click inside Chrome.</p>
+    <p class="sub">Full Chrome interaction playground — glowing cursor, typing, dropdowns, checkboxes, drag, upload, iframes & dialogs.</p>
 
     <form id="search-form" class="search-box">
       <input id="q" name="q" type="search" placeholder="Search anything like a human..." aria-label="Search input" />
@@ -127,10 +173,43 @@ const DEMO_HTML = `<!doctype html>
 
     <div id="status" class="status">Waiting for human cursor interaction...</div>
 
-    <div id="results" class="results">
-      <div class="card"><strong>Tip:</strong> Hover states and click ripples respond to real trusted CDP pointer events.</div>
-      <div class="card"><strong>Notice:</strong> Your physical mouse stays completely free while Chrome is driven.</div>
+    <div class="controls">
+      <div class="card">
+        <label for="engine-select" style="display:block;margin-bottom:8px;">Mode Selector</label>
+        <select id="engine-select" aria-label="Mode Selector">
+          <option value="human">Human Speed</option>
+          <option value="turbo">Turbo Speed</option>
+          <option value="relaxed">Relaxed Speed</option>
+        </select>
+      </div>
+
+      <div class="card" style="display:flex;align-items:center;gap:10px;">
+        <input id="agree-box" type="checkbox" aria-label="Enable visible trail" />
+        <label for="agree-box">Enable visible trail</label>
+      </div>
+
+      <div class="card">
+        <label for="file-input" style="display:block;margin-bottom:8px;">Upload File</label>
+        <input id="file-input" type="file" aria-label="Upload File" />
+      </div>
+
+      <div class="card" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <button id="alert-btn" type="button">Trigger Confirm</button>
+        <button id="async-btn" type="button">Load Async Badge</button>
+      </div>
     </div>
+
+    <div class="card">
+      <strong>Pointer Drag &amp; Drop</strong>
+      <div class="drag-row">
+        <div id="drag-source" class="drag-box" role="button" tabindex="0">Drag Me</div>
+        <div id="drop-target" class="drop-zone" role="region" aria-label="Drop Target">Drop Here</div>
+      </div>
+    </div>
+
+    <iframe id="nested-frame" title="Nested Interactive Frame" src="/iframe"></iframe>
+
+    <div id="results" style="display:grid;gap:12px;margin-top:16px;"></div>
 
     <div class="spacer">Scroll down zone — cursor scrolls smoothly via real mouseWheel ticks</div>
 
@@ -154,8 +233,57 @@ const DEMO_HTML = `<!doctype html>
       statusEl.textContent = 'Searched for: "' + val + '"';
       const card = document.createElement('div');
       card.className = 'card';
-      card.innerHTML = '<strong>Result:</strong> ' + (val || '(empty)') + ' — submitted via human cursor & keyboard';
+      card.textContent = 'Result: ' + (val || '(empty)');
       resultsEl.prepend(card);
+    });
+
+    document.getElementById('engine-select').addEventListener('change', (e) => {
+      statusEl.textContent = 'Selected mode: ' + e.target.value;
+    });
+
+    document.getElementById('agree-box').addEventListener('change', (e) => {
+      statusEl.textContent = 'Checkbox state: ' + String(e.target.checked);
+    });
+
+    document.getElementById('file-input').addEventListener('change', (e) => {
+      const f = e.target.files && e.target.files[0];
+      statusEl.textContent = f ? 'Uploaded file: ' + f.name : 'No file';
+    });
+
+    document.getElementById('alert-btn').addEventListener('click', () => {
+      const ok = window.confirm('Proceed with human cursor action?');
+      statusEl.textContent = 'Confirm result: ' + String(ok);
+    });
+
+    document.getElementById('async-btn').addEventListener('click', () => {
+      setTimeout(() => {
+        const badge = document.createElement('div');
+        badge.className = 'card';
+        badge.id = 'async-badge';
+        badge.textContent = 'Async Badge Ready';
+        resultsEl.prepend(badge);
+      }, 280);
+    });
+
+    // Pointer-based drag tracking (works cleanly with real CDP mousePressed -> mouseMoved -> mouseReleased)
+    let dragging = false;
+    const dragSrc = document.getElementById('drag-source');
+    const dropZone = document.getElementById('drop-target');
+    dragSrc.addEventListener('mousedown', () => { dragging = true; });
+    window.addEventListener('mouseup', (e) => {
+      if (!dragging) return;
+      dragging = false;
+      const r = dropZone.getBoundingClientRect();
+      if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
+        dropZone.textContent = 'Dropped Successfully!';
+        statusEl.textContent = 'Pointer drag completed!';
+      }
+    });
+
+    window.addEventListener('message', (e) => {
+      if (e.data && e.data.type === 'iframe-clicked') {
+        statusEl.textContent = 'Received click from iframe!';
+      }
     });
 
     document.getElementById('confirm-btn').addEventListener('click', () => {
@@ -166,10 +294,14 @@ const DEMO_HTML = `<!doctype html>
 </body>
 </html>`;
 
-/** Starts a local interactive HTML demo page for testing visible cursor actions offline. */
+/** Starts a local interactive HTML demo server (including nested iframe) for offline testing. */
 export async function startDemoPageServer(): Promise<{ url: string; close: () => Promise<void> }> {
-  const server = http.createServer((_req, res) => {
+  const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (req.url === '/iframe') {
+      res.end(IFRAME_HTML);
+      return;
+    }
     res.end(DEMO_HTML);
   });
 
