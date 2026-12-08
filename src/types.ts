@@ -29,7 +29,7 @@ export interface SnapshotElement {
   disabled?: boolean;
 }
 
-/** Result of inspecting the active page's accessibility tree (including iframes). */
+/** Result of inspecting the active page's accessibility tree (including iframes & shadow DOM). */
 export interface SnapshotResult {
   url: string;
   title: string;
@@ -108,7 +108,7 @@ export interface BrowserCookie {
   sameSite?: 'Strict' | 'Lax' | 'None';
 }
 
-/** Portable browser auth/storage snapshot saved to disk. */
+/** Portable browser auth/storage snapshot saved to disk (supports multi-origin localStorage). */
 export interface SavedBrowserState {
   savedAt: string;
   cookies: BrowserCookie[];
@@ -116,6 +116,82 @@ export interface SavedBrowserState {
     origin: string;
     localStorage: Array<{ name: string; value: string }>;
   }>;
+}
+
+/** AES-256-GCM encrypted envelope stored on disk when vault encryption is enabled. */
+export interface EncryptedVaultEnvelope {
+  encrypted: true;
+  algorithm: 'aes-256-gcm';
+  salt: string;
+  iv: string;
+  tag: string;
+  ciphertext: string;
+}
+
+/** Semantic locator query (`find`) supporting role, text, label, placeholder, testid, nth, and parent scope. */
+export type SemanticLocatorBy = 'role' | 'text' | 'label' | 'placeholder' | 'testid' | 'css';
+
+export interface SemanticFindQuery {
+  by: SemanticLocatorBy;
+  value: string;
+  nth?: number;
+  within?: string;
+}
+
+/** File download result captured via Chrome `Browser.setDownloadBehavior` & progress events. */
+export interface DownloadResult {
+  guid: string;
+  suggestedFilename: string;
+  filePath: string;
+  url: string;
+  totalBytes: number;
+  state: 'completed' | 'canceled';
+}
+
+/** Network interception / mocking rule applied via CDP `Fetch.enable`. */
+export interface NetworkRouteRule {
+  id: string;
+  urlPattern: string;
+  abort?: boolean;
+  status?: number;
+  body?: string;
+  headers?: Record<string, string>;
+  contentType?: string;
+}
+
+/** Security policy for domain filtering and destructive action gating. */
+export interface SecurityPolicy {
+  allowedDomains?: string[];
+  blockedDomains?: string[];
+  confirmActions?: string[];
+  guardDestructive?: boolean;
+}
+
+/** Pending destructive action awaiting user confirmation (`confirm <id>` / `deny <id>`). */
+export interface PendingConfirmation {
+  id: string;
+  action: string;
+  target: string;
+  reason: string;
+  createdAt: string;
+}
+
+/** Snapshot diff output showing added, removed, and unchanged counts. */
+export interface SnapshotDiffResult {
+  added: string[];
+  removed: string[];
+  changed: boolean;
+  summary: string;
+  diffText: string;
+}
+
+/** Result of a screencast video/frame recording session. */
+export interface RecordingResult {
+  outputPath: string;
+  frameCount: number;
+  durationMs: number;
+  encodedVideo: boolean;
+  framesDir: string;
 }
 
 /** Persisted metadata for a running cursor-browser-human daemon session. */

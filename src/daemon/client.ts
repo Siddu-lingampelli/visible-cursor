@@ -12,6 +12,12 @@ export interface EnsureDaemonOptions {
   cdpPort?: number;
   autoConnect?: boolean;
   noAutoDialog?: boolean;
+  proxy?: string;
+  proxyBypass?: string;
+  allowedDomains?: string;
+  blockedDomains?: string;
+  guardDestructive?: boolean;
+  confirmActions?: string;
   width?: number;
   height?: number;
   speed?: number;
@@ -70,6 +76,12 @@ export class DaemonClient {
     if (options.cdpPort) args.push('--cdp', String(options.cdpPort));
     if (options.autoConnect) args.push('--auto-connect');
     if (options.noAutoDialog) args.push('--no-auto-dialog');
+    if (options.proxy) args.push('--proxy', options.proxy);
+    if (options.proxyBypass) args.push('--proxy-bypass', options.proxyBypass);
+    if (options.allowedDomains) args.push('--allowed-domains', options.allowedDomains);
+    if (options.blockedDomains) args.push('--blocked-domains', options.blockedDomains);
+    if (options.guardDestructive) args.push('--guard-destructive');
+    if (options.confirmActions) args.push('--confirm-actions', options.confirmActions);
     if (options.width) args.push('--width', String(options.width));
     if (options.height) args.push('--height', String(options.height));
     if (options.speed) args.push('--speed', String(options.speed));

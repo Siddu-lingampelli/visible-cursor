@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { CdpClient } from '../cdp/client.js';
 import type { BrowserCookie, SavedBrowserState } from '../types.js';
+import { decryptVaultData, encryptVaultData, isEncryptedEnvelope } from './security.js';
 
 export async function getAllCookies(cdp: CdpClient, sessionId: string): Promise<BrowserCookie[]> {
   const res = await cdp.send<{ cookies?: BrowserCookie[] }>('Network.getAllCookies', {}, sessionId);
@@ -64,37 +65,64 @@ export async function manageWebStorage(
   return res.result?.value ?? null;
 }
 
+/** Exports cookies and multi-origin `localStorage` via CDP `DOMStorage`, optionally encrypted. */
 export async function exportBrowserState(
   cdp: CdpClient,
   sessionId: string,
-  filePath: string
-): Promise<{ filePath: string; cookieCount: number; originCount: number }> {
+  filePath: string,
+  options: { visitedOrigins?: Iterable<string>; passphrase?: string } = {}
+): Promise<{ filePath: string; cookieCount: number; originCount: number; encrypted: boolean }> {
   const cookies = await getAllCookies(cdp, sessionId);
-  const originData = await cdp.send<{
-    result?: { value?: { origin: string; entries: Array<{ name: string; value: string }> } };
-  }>(
+
+  const originSet = new Set<string>(options.visitedOrigins ?? []);
+  const currentRes = await cdp.send<{ result?: { value?: string } }>(
     'Runtime.evaluate',
-    {
-      expression: `(() => {
-        const origin = location.origin;
-        const entries = [];
-        try {
-          for (let i = 0; i < localStorage.length; i++) {
-            const name = localStorage.key(i);
-            if (name !== null) entries.push({ name, value: localStorage.getItem(name) || '' });
-          }
-        } catch {}
-        return { origin, entries };
-      })()`,
-      returnByValue: true,
-    },
+    { expression: 'location.origin', returnByValue: true },
     sessionId
   );
+  const currentOrigin = currentRes.result?.value;
+  if (currentOrigin && currentOrigin !== 'null') {
+    originSet.add(currentOrigin);
+  }
+
+  await cdp.send('DOMStorage.enable', {}, sessionId).catch(() => {});
 
   const origins: SavedBrowserState['origins'] = [];
-  const originVal = originData.result?.value;
-  if (originVal && originVal.origin && originVal.origin !== 'null') {
-    origins.push({ origin: originVal.origin, localStorage: originVal.entries });
+  for (const origin of originSet) {
+    if (!origin || origin === 'null') continue;
+    try {
+      const storageRes = await cdp.send<{ entries?: Array<[string, string]> }>(
+        'DOMStorage.getDOMStorageItems',
+        { storageId: { securityOrigin: origin, isLocalStorage: true } },
+        sessionId
+      );
+      const entries = (storageRes.entries ?? []).map(([name, value]) => ({ name, value }));
+      if (entries.length > 0 || origin === currentOrigin) {
+        origins.push({ origin, localStorage: entries });
+      }
+    } catch {
+      // Fallback to Runtime.evaluate for active origin if DOMStorage fails
+      if (origin === currentOrigin) {
+        const evalRes = await cdp.send<{
+          result?: { value?: Array<{ name: string; value: string }> };
+        }>(
+          'Runtime.evaluate',
+          {
+            expression: `(() => {
+              const out = [];
+              for (let i = 0; i < localStorage.length; i++) {
+                const name = localStorage.key(i);
+                if (name !== null) out.push({ name, value: localStorage.getItem(name) || '' });
+              }
+              return out;
+            })()`,
+            returnByValue: true,
+          },
+          sessionId
+        );
+        origins.push({ origin, localStorage: evalRes.result?.value ?? [] });
+      }
+    }
   }
 
   const state: SavedBrowserState = {
@@ -103,55 +131,111 @@ export async function exportBrowserState(
     origins,
   };
 
+  const pass = options.passphrase ?? process.env.CURSOR_BROWSER_VAULT_KEY;
+  const payload = pass ? encryptVaultData(state, pass) : state;
+
   const absPath = path.resolve(filePath);
   fs.mkdirSync(path.dirname(absPath), { recursive: true });
-  fs.writeFileSync(absPath, JSON.stringify(state, null, 2), 'utf8');
-  return { filePath: absPath, cookieCount: cookies.length, originCount: origins.length };
+  fs.writeFileSync(absPath, JSON.stringify(payload, null, 2), 'utf8');
+
+  return {
+    filePath: absPath,
+    cookieCount: cookies.length,
+    originCount: origins.length,
+    encrypted: Boolean(pass),
+  };
 }
 
+/** Restores cookies and multi-origin `localStorage` from a plain or encrypted state file. */
 export async function importBrowserState(
   cdp: CdpClient,
   sessionId: string,
-  filePath: string
-): Promise<{ filePath: string; cookieCount: number; originRestored: boolean }> {
+  filePath: string,
+  options: { passphrase?: string } = {}
+): Promise<{
+  filePath: string;
+  cookieCount: number;
+  originsRestored: number;
+  originRestored: boolean;
+  pendingOrigins: Array<{ origin: string; localStorage: Array<{ name: string; value: string }> }>;
+}> {
   const absPath = path.resolve(filePath);
   if (!fs.existsSync(absPath)) {
     throw new Error(`Saved state file not found: ${absPath}`);
   }
-  const state = JSON.parse(fs.readFileSync(absPath, 'utf8')) as SavedBrowserState;
+
+  const rawParsed = JSON.parse(fs.readFileSync(absPath, 'utf8')) as unknown;
+  const pass = options.passphrase ?? process.env.CURSOR_BROWSER_VAULT_KEY ?? '';
+  const state = isEncryptedEnvelope(rawParsed)
+    ? decryptVaultData<SavedBrowserState>(rawParsed, pass)
+    : (rawParsed as SavedBrowserState);
 
   if (Array.isArray(state.cookies) && state.cookies.length > 0) {
     await cdp.send('Network.setCookies', { cookies: state.cookies }, sessionId);
   }
 
-  let originRestored = false;
-  if (Array.isArray(state.origins) && state.origins.length > 0) {
-    const currentOriginRes = await cdp.send<{ result?: { value?: string } }>(
-      'Runtime.evaluate',
-      { expression: 'location.origin', returnByValue: true },
-      sessionId
-    );
-    const currentOrigin = currentOriginRes.result?.value;
-    const match = state.origins.find((o) => o.origin === currentOrigin);
-    if (match) {
+  await cdp.send('DOMStorage.enable', {}, sessionId).catch(() => {});
+  const currentRes = await cdp.send<{ result?: { value?: string } }>(
+    'Runtime.evaluate',
+    { expression: 'location.origin', returnByValue: true },
+    sessionId
+  );
+  const currentOrigin = currentRes.result?.value;
+
+  let originsRestored = 0;
+  let currentOriginRestored = false;
+  const pendingOrigins: Array<{ origin: string; localStorage: Array<{ name: string; value: string }> }> = [];
+
+  for (const entry of state.origins ?? []) {
+    if (!entry.origin || entry.localStorage.length === 0) continue;
+
+    if (entry.origin === currentOrigin) {
       await cdp.send(
         'Runtime.evaluate',
         {
           expression: `(() => {
-            for (const item of ${JSON.stringify(match.localStorage)}) {
+            for (const item of ${JSON.stringify(entry.localStorage)}) {
               localStorage.setItem(item.name, item.value);
             }
           })()`,
         },
         sessionId
       );
-      originRestored = true;
+      originsRestored++;
+      currentOriginRestored = true;
+      continue;
+    }
+
+    // Try CDP DOMStorage directly; also queue for origin-matched init injection on next navigation
+    let restoredViaCdp = false;
+    try {
+      for (const item of entry.localStorage) {
+        await cdp.send(
+          'DOMStorage.setDOMStorageItem',
+          {
+            storageId: { securityOrigin: entry.origin, isLocalStorage: true },
+            key: item.name,
+            value: item.value,
+          },
+          sessionId
+        );
+      }
+      restoredViaCdp = true;
+      originsRestored++;
+    } catch {
+      restoredViaCdp = false;
+    }
+
+    if (!restoredViaCdp) {
+      pendingOrigins.push(entry);
     }
   }
 
   return {
     filePath: absPath,
     cookieCount: state.cookies?.length ?? 0,
-    originRestored,
+    originsRestored,
+    originRestored: currentOriginRestored,
+    pendingOrigins,
   };
 }

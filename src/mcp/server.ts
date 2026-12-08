@@ -508,6 +508,254 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
   );
 
   server.registerTool(
+    'browser_find',
+    {
+      title: 'Find & Act by Semantic Locator',
+      description:
+        'Locates visible elements (piercing open Shadow DOM & iframes) by role, text, label, placeholder, testid, or css, optionally scoped within a parent container and selecting the nth match.',
+      inputSchema: {
+        by: z.enum(['role', 'text', 'label', 'placeholder', 'testid', 'css']),
+        value: z.string(),
+        action: z.enum(['click', 'dblclick', 'hover', 'type', 'check', 'uncheck', 'text']).default('click'),
+        nth: z.number().int().optional(),
+        within: z.string().optional().describe('Optional parent CSS container selector'),
+        text: z.string().optional().describe('Text to type when action="type"'),
+        clear: z.boolean().optional(),
+        submit: z.boolean().optional(),
+        force: z.boolean().optional(),
+        speed: speedField,
+        session: sessionField,
+      },
+    },
+    async ({ by, value, action, nth, within, text, clear, submit, force, speed, session }) => {
+      const res = await getClient(session).call(
+        'find',
+        { by, value, findAction: action, nth, within, text, clear, submit, force, speed },
+        config.daemonOptions
+      );
+      return textResult(JSON.stringify(res));
+    }
+  );
+
+  server.registerTool(
+    'browser_read',
+    {
+      title: 'Extract Reader-Mode Article Text',
+      description: 'Extracts clean article/main readable text without navbars, scripts, or footers.',
+      inputSchema: { session: sessionField },
+    },
+    async ({ session }) => {
+      const res = await getClient(session).call<{ title: string; wordCount: number; text: string }>(
+        'read',
+        {},
+        config.daemonOptions
+      );
+      return textResult(`${res.title} (${res.wordCount} words)\n\n${res.text}`);
+    }
+  );
+
+  server.registerTool(
+    'browser_download',
+    {
+      title: 'Click & Wait for Download',
+      description: 'Visibly clicks a download link/button and waits for the file download to complete on disk.',
+      inputSchema: {
+        target: z.string(),
+        savePath: z.string().optional(),
+        speed: speedField,
+        session: sessionField,
+      },
+    },
+    async ({ target, savePath, speed, session }) => {
+      const res = await getClient(session).call(
+        'download',
+        { target, savePath, speed },
+        config.daemonOptions
+      );
+      return textResult(JSON.stringify(res));
+    }
+  );
+
+  server.registerTool(
+    'browser_pdf',
+    {
+      title: 'Export Page as PDF',
+      description: 'Saves the current Chrome page as a PDF document.',
+      inputSchema: {
+        filePath: z.string(),
+        landscape: z.boolean().optional(),
+        session: sessionField,
+      },
+    },
+    async ({ filePath, landscape, session }) => {
+      const res = await getClient(session).call(
+        'pdf',
+        { filePath, landscape: Boolean(landscape) },
+        config.daemonOptions
+      );
+      return textResult(JSON.stringify(res));
+    }
+  );
+
+  server.registerTool(
+    'browser_clipboard',
+    {
+      title: 'Read or Write Clipboard',
+      description: 'Reads from or writes text to the Chrome clipboard.',
+      inputSchema: {
+        op: z.enum(['read', 'write']),
+        text: z.string().optional(),
+        session: sessionField,
+      },
+    },
+    async ({ op, text, session }) => {
+      const res = await getClient(session).call<{ text: string }>(
+        'clipboard',
+        { op, text },
+        config.daemonOptions
+      );
+      return textResult(res.text);
+    }
+  );
+
+  server.registerTool(
+    'browser_set_env',
+    {
+      title: 'Configure Viewport, Geo, Timezone, or Media',
+      description: 'Sets mobile/desktop viewport, geolocation, timezone, or dark/light color scheme.',
+      inputSchema: {
+        setting: z.enum(['viewport', 'geo', 'timezone', 'media']),
+        width: z.number().optional(),
+        height: z.number().optional(),
+        mobile: z.boolean().optional(),
+        latitude: z.number().optional(),
+        longitude: z.number().optional(),
+        timezoneId: z.string().optional(),
+        colorScheme: z.enum(['dark', 'light', 'no-preference']).optional(),
+        session: sessionField,
+      },
+    },
+    async ({ setting, width, height, mobile, latitude, longitude, timezoneId, colorScheme, session }) => {
+      const client = getClient(session);
+      let res: unknown;
+      if (setting === 'viewport') {
+        res = await client.call('setViewport', { width: width ?? 1280, height: height ?? 800, mobile: Boolean(mobile) }, config.daemonOptions);
+      } else if (setting === 'geo') {
+        res = await client.call('setGeo', { latitude, longitude }, config.daemonOptions);
+      } else if (setting === 'timezone') {
+        res = await client.call('setTimezone', { timezoneId }, config.daemonOptions);
+      } else {
+        res = await client.call('setMedia', { colorScheme: colorScheme ?? 'dark' }, config.daemonOptions);
+      }
+      return textResult(JSON.stringify(res));
+    }
+  );
+
+  server.registerTool(
+    'browser_network_route',
+    {
+      title: 'Intercept, Mock, or Block Network Requests',
+      description: 'Adds or removes Fetch interception rules, blocks URLs, or reads response bodies.',
+      inputSchema: {
+        action: z.enum(['route', 'unroute', 'block', 'body', 'log']),
+        urlPattern: z.string().optional(),
+        abort: z.boolean().optional(),
+        status: z.number().optional(),
+        body: z.string().optional(),
+        contentType: z.string().optional(),
+        patterns: z.array(z.string()).optional(),
+        requestId: z.string().optional(),
+        session: sessionField,
+      },
+    },
+    async ({ action, urlPattern, abort, status, body, contentType, patterns, requestId, session }) => {
+      const client = getClient(session);
+      const mapAction =
+        action === 'route'
+          ? 'networkRoute'
+          : action === 'unroute'
+            ? 'networkUnroute'
+            : action === 'block'
+              ? 'networkBlock'
+              : action === 'body'
+                ? 'networkBody'
+                : 'network';
+      const res = await client.call(
+        mapAction,
+        { urlPattern, abort, status, body, contentType, patterns, requestId },
+        config.daemonOptions
+      );
+      return textResult(JSON.stringify(res));
+    }
+  );
+
+  server.registerTool(
+    'browser_diff',
+    {
+      title: 'Diff Page Snapshots',
+      description: 'Compares the latest page snapshot against the previous snapshot (or compares two URLs).',
+      inputSchema: {
+        url1: z.string().optional(),
+        url2: z.string().optional(),
+        session: sessionField,
+      },
+    },
+    async ({ url1, url2, session }) => {
+      const client = getClient(session);
+      const res =
+        url1 && url2
+          ? await client.call<{ summary: string; diffText: string }>('diffUrl', { url1, url2 }, config.daemonOptions)
+          : await client.call<{ summary: string; diffText: string }>('diffSnapshot', {}, config.daemonOptions);
+      return textResult(`${res.summary}\n${res.diffText}`);
+    }
+  );
+
+  server.registerTool(
+    'browser_record',
+    {
+      title: 'Start or Stop Screencast Recording',
+      description: 'Records Chrome viewport frames (including the glowing cursor) to an .mp4/.webm video or folder.',
+      inputSchema: {
+        action: z.enum(['start', 'stop']),
+        outputPath: z.string().optional(),
+        fps: z.number().optional(),
+        session: sessionField,
+      },
+    },
+    async ({ action, outputPath, fps, session }) => {
+      const client = getClient(session);
+      const res =
+        action === 'start'
+          ? await client.call('recordStart', { outputPath: outputPath ?? `recording-${Date.now()}.mp4`, fps }, config.daemonOptions)
+          : await client.call('recordStop', {}, config.daemonOptions);
+      return textResult(JSON.stringify(res));
+    }
+  );
+
+  server.registerTool(
+    'browser_confirm',
+    {
+      title: 'Confirm or Deny Gated Destructive Action',
+      description: 'Approves or cancels a pending destructive action blocked by confirmation policy.',
+      inputSchema: {
+        action: z.enum(['list', 'confirm', 'deny']),
+        id: z.string().optional(),
+        session: sessionField,
+      },
+    },
+    async ({ action, id, session }) => {
+      const client = getClient(session);
+      const res =
+        action === 'list'
+          ? await client.call('pendingConfirms', {}, config.daemonOptions)
+          : action === 'confirm'
+            ? await client.call('confirm', { id }, config.daemonOptions)
+            : await client.call('deny', { id }, config.daemonOptions);
+      return textResult(JSON.stringify(res));
+    }
+  );
+
+  server.registerTool(
     'browser_close',
     {
       title: 'Close Browser Session',

@@ -1,10 +1,26 @@
 export { HumanBrowserController, type ControllerStartOptions, type SearchEngine } from './browser/controller.js';
 export {
   captureAccessibilitySnapshot,
+  computeSnapshotDiff,
+  extractReadableText,
   findSearchCandidateInSnapshot,
+  findSemanticElementObject,
   matchSnapshotElement,
   type FrameSessionRef,
 } from './browser/snapshot.js';
+export { NetworkInterceptor, fetchNetworkResponseBody } from './browser/network.js';
+export { ScreencastRecorder } from './browser/recording.js';
+export {
+  checkUrlSecurity,
+  decryptVaultData,
+  deleteVaultEntry,
+  encryptVaultData,
+  isEncryptedEnvelope,
+  listVaultEntries,
+  loadVaultEntry,
+  matchDestructiveAction,
+  saveVaultEntry,
+} from './browser/security.js';
 export {
   clearAllCookies,
   exportBrowserState,

@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { CdpClient } from '../cdp/client.js';
 import {
@@ -20,18 +21,38 @@ import type {
   ConsoleEntry,
   CursorState,
   DialogInfo,
+  DownloadResult,
   ErrorEntry,
   MotionOptions,
   NetworkEntry,
+  NetworkRouteRule,
+  PendingConfirmation,
   Point,
+  RecordingResult,
   Rect,
+  SecurityPolicy,
+  SemanticFindQuery,
+  SnapshotDiffResult,
   SnapshotElement,
   SnapshotResult,
   TabInfo,
 } from '../types.js';
+import { fetchNetworkResponseBody, NetworkInterceptor } from './network.js';
+import { ScreencastRecorder } from './recording.js';
+import {
+  checkUrlSecurity,
+  deleteVaultEntry,
+  listVaultEntries,
+  loadVaultEntry,
+  matchDestructiveAction,
+  saveVaultEntry,
+} from './security.js';
 import {
   captureAccessibilitySnapshot,
+  computeSnapshotDiff,
+  extractReadableText,
   findSearchCandidateInSnapshot,
+  findSemanticElementObject,
   matchSnapshotElement,
   type FrameSessionRef,
 } from './snapshot.js';
@@ -114,6 +135,9 @@ export interface ControllerStartOptions {
   cdpPort?: number;
   autoConnect?: boolean;
   autoDialog?: boolean;
+  proxy?: string;
+  proxyBypass?: string;
+  securityPolicy?: SecurityPolicy;
   width?: number;
   height?: number;
   speed?: number;
@@ -147,6 +171,8 @@ export class HumanBrowserController {
   };
 
   private lastSnapshot: SnapshotElement[] = [];
+  private lastSnapshotText = '';
+  private previousSnapshotText = '';
   private defaultSpeed = 1.0;
 
   private autoDialog = true;
@@ -158,6 +184,18 @@ export class HumanBrowserController {
   private pageErrors: ErrorEntry[] = [];
   private networkLog: NetworkEntry[] = [];
 
+  private networkInterceptor = new NetworkInterceptor();
+  private recorder = new ScreencastRecorder();
+  private securityPolicy: SecurityPolicy = {};
+  private pendingConfirmations = new Map<
+    string,
+    { meta: PendingConfirmation; execute: () => Promise<Record<string, unknown>> }
+  >();
+  private nextConfirmId = 1;
+  private visitedOrigins = new Set<string>();
+  private activeDownloads = new Map<string, DownloadResult>();
+  private clipboardBuffer = '';
+
   async start(options: ControllerStartOptions): Promise<{
     cdpPort: number;
     chromePid: number | null;
@@ -167,6 +205,7 @@ export class HumanBrowserController {
   }> {
     this.defaultSpeed = Math.max(0.25, Math.min(4.0, options.speed ?? 1.0));
     this.autoDialog = options.autoDialog !== false;
+    this.securityPolicy = options.securityPolicy ?? {};
     this.userDataDir = options.userDataDir;
 
     let wsEndpoint: string;
@@ -180,6 +219,8 @@ export class HumanBrowserController {
       const launched: LaunchedChrome = await launchHeadedChrome({
         chromePath: options.chromePath,
         userDataDir: options.userDataDir,
+        proxy: options.proxy,
+        proxyBypass: options.proxyBypass,
         width: options.width,
         height: options.height,
       });
@@ -310,11 +351,69 @@ export class HumanBrowserController {
       }
     });
 
-    cdp.on('Page.frameNavigated', (_params: unknown, sessionId?: string) => {
+    cdp.on('Page.frameNavigated', (params: { frame?: { url?: string; parentId?: string } }, sessionId?: string) => {
+      const frameUrl = params.frame?.url;
+      if (frameUrl && !params.frame?.parentId) {
+        try {
+          const parsed = new URL(frameUrl);
+          if (parsed.origin && parsed.origin !== 'null') {
+            this.visitedOrigins.add(parsed.origin);
+          }
+        } catch {
+          // ignore
+        }
+      }
       if (sessionId && sessionId === this.activeSessionIdOrNull()) {
         void this.injectOrSyncOverlay(sessionId);
       }
     });
+
+    cdp.on(
+      'Fetch.requestPaused',
+      (params: { requestId?: string; request?: { url?: string } }, sessionId?: string) => {
+        if (sessionId) {
+          void this.networkInterceptor.handleRequestPaused(cdp, sessionId, params);
+        }
+      }
+    );
+
+    cdp.on(
+      'Page.screencastFrame',
+      (params: { data?: string; sessionId?: number }, sessionId?: string) => {
+        if (sessionId) {
+          this.recorder.handleFrame(cdp, sessionId, params);
+        }
+      }
+    );
+
+    cdp.on(
+      'Browser.downloadWillBegin',
+      (params: { guid?: string; suggestedFilename?: string; url?: string }) => {
+        if (!params.guid) return;
+        this.activeDownloads.set(params.guid, {
+          guid: params.guid,
+          suggestedFilename: String(params.suggestedFilename ?? 'download'),
+          filePath: '',
+          url: String(params.url ?? ''),
+          totalBytes: 0,
+          state: 'completed',
+        });
+      }
+    );
+
+    cdp.on(
+      'Browser.downloadProgress',
+      (params: { guid?: string; state?: string; totalBytes?: number; filePath?: string }) => {
+        if (!params.guid) return;
+        const existing = this.activeDownloads.get(params.guid);
+        if (!existing) return;
+        if (typeof params.totalBytes === 'number') existing.totalBytes = params.totalBytes;
+        if (params.filePath) existing.filePath = params.filePath;
+        if (params.state === 'canceled' || params.state === 'completed') {
+          existing.state = params.state;
+        }
+      }
+    );
 
     cdp.on(
       'Page.javascriptDialogOpening',
@@ -511,6 +610,7 @@ export class HumanBrowserController {
         { source: buildCursorOverlayScript(this.cursor) },
         sessionId
       );
+      await this.networkInterceptor.attachSession(cdp, sessionId);
       await this.injectOrSyncOverlay(sessionId);
     } catch {
       this.configuredSessions.delete(sessionId);
@@ -579,6 +679,11 @@ export class HumanBrowserController {
   /** Navigates the active Chrome tab to `url`, keeping the glowing cursor alive across the load. */
   async open(url: string): Promise<{ url: string; title: string }> {
     const normalizedUrl = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) ? url : `https://${url}`;
+    const policyCheck = checkUrlSecurity(normalizedUrl, this.securityPolicy);
+    if (!policyCheck.allowed) {
+      throw new Error(policyCheck.reason ?? `Navigation blocked by security policy: ${normalizedUrl}`);
+    }
+
     const target = this.ensureActiveTarget();
     await this.ensureSessionReady(target.sessionId);
 
@@ -594,6 +699,12 @@ export class HumanBrowserController {
     await this.syncOverlayState(target.sessionId, { mode: 'idle', label: '' });
 
     const meta = await this.getPageMeta(target.sessionId);
+    try {
+      const origin = new URL(meta.url).origin;
+      if (origin && origin !== 'null') this.visitedOrigins.add(origin);
+    } catch {
+      // ignore
+    }
     target.url = meta.url;
     target.title = meta.title;
     this.lastSnapshot = [];
@@ -673,6 +784,10 @@ export class HumanBrowserController {
       includeContext: options.includeContext,
       iframeSessions: activeIframes,
     });
+    if (this.lastSnapshotText) {
+      this.previousSnapshotText = this.lastSnapshotText;
+    }
+    this.lastSnapshotText = snap.text;
     this.lastSnapshot = snap.elements;
     target.url = snap.url;
     target.title = snap.title;
@@ -855,9 +970,23 @@ export class HumanBrowserController {
               expression: `(() => {
                 const q = ${JSON.stringify(cssSelector)};
                 const explicitCss = ${JSON.stringify(isCssExplicit)};
+                const queryDeep = (root, sel) => {
+                  const out = [];
+                  const visit = (node) => {
+                    if (!node || !node.querySelectorAll) return;
+                    try {
+                      for (const el of node.querySelectorAll(sel)) out.push(el);
+                    } catch {}
+                    for (const host of node.querySelectorAll('*')) {
+                      if (host.shadowRoot) visit(host.shadowRoot);
+                    }
+                  };
+                  visit(root);
+                  return out;
+                };
                 const collectDocs = (rootDoc) => {
                   const docs = [rootDoc];
-                  for (const fr of Array.from(rootDoc.querySelectorAll('iframe'))) {
+                  for (const fr of queryDeep(rootDoc, 'iframe')) {
                     try {
                       if (fr.contentDocument) docs.push(...collectDocs(fr.contentDocument));
                     } catch {}
@@ -867,17 +996,15 @@ export class HumanBrowserController {
                 const docs = collectDocs(document);
                 if (explicitCss || /^[#.\[]/.test(q)) {
                   for (const doc of docs) {
-                    try {
-                      const el = doc.querySelector(q);
-                      if (el) return el;
-                    } catch {}
+                    const hit = queryDeep(doc, q)[0];
+                    if (hit) return hit;
                   }
                 }
                 const lower = q.toLowerCase();
                 const selector = 'a, button, input, textarea, select, [role], [aria-label], [placeholder], [title], [data-testid], [draggable="true"], [tabindex]';
                 const matches = [];
                 for (const doc of docs) {
-                  for (const el of Array.from(doc.querySelectorAll(selector))) {
+                  for (const el of queryDeep(doc, selector)) {
                     const style = doc.defaultView ? doc.defaultView.getComputedStyle(el) : getComputedStyle(el);
                     if (style.visibility === 'hidden' || style.display === 'none') continue;
                     const rect = el.getBoundingClientRect();
@@ -1096,6 +1223,114 @@ export class HumanBrowserController {
     await this.syncOverlayState(sessionId, { mode: 'idle', label: '' });
   }
 
+  /**
+   * Verifies via `document.elementFromPoint(x, y)` (piercing Shadow DOM & same-origin iframes)
+   * that `point` actually hits the target element rather than a covering banner/modal/header.
+   */
+  private async checkPointOcclusion(
+    mainSessionId: string,
+    resolved: ResolvedTarget,
+    point: Point
+  ): Promise<{ occluded: boolean; blockerDesc?: string }> {
+    const cdp = this.requireCdp();
+    if (resolved.sessionId !== mainSessionId) {
+      // Cross-origin OOPIF: verify top document hits an <iframe> at (point.x, point.y)
+      const res = await cdp.send<{ result?: { value?: { ok: boolean; desc: string } } }>(
+        'Runtime.evaluate',
+        {
+          expression: `(() => {
+            const hit = document.elementFromPoint(${point.x}, ${point.y});
+            if (!hit) return { ok: true, desc: '' };
+            if (hit.tagName && hit.tagName.toLowerCase() === 'iframe') return { ok: true, desc: '' };
+            const desc = hit.tagName.toLowerCase() + (hit.id ? '#' + hit.id : '') + (hit.className && typeof hit.className === 'string' ? '.' + hit.className.trim().split(/\\s+/).slice(0,2).join('.') : '');
+            return { ok: false, desc };
+          })()`,
+          returnByValue: true,
+        },
+        mainSessionId
+      );
+      const val = res.result?.value;
+      return val && !val.ok ? { occluded: true, blockerDesc: val.desc } : { occluded: false };
+    }
+
+    const res = await cdp.send<{ result?: { value?: { ok: boolean; desc: string } } }>(
+      'Runtime.callFunctionOn',
+      {
+        objectId: resolved.objectId,
+        functionDeclaration: `function(px, py) {
+          const deepHit = (doc, x, y) => {
+            let hit = doc.elementFromPoint(x, y);
+            while (hit && hit.shadowRoot && hit.shadowRoot.elementFromPoint) {
+              const inner = hit.shadowRoot.elementFromPoint(x, y);
+              if (!inner || inner === hit) break;
+              hit = inner;
+            }
+            return hit;
+          };
+
+          // If target lives inside a same-origin iframe, step into frameElement first
+          let doc = document;
+          let x = px;
+          let y = py;
+          let hit = deepHit(doc, x, y);
+          const ownerDoc = this.ownerDocument;
+          if (ownerDoc && ownerDoc !== document) {
+            const win = ownerDoc.defaultView;
+            const frameEl = win && win.frameElement;
+            if (frameEl && hit && (hit === frameEl || frameEl.contains(hit))) {
+              const fRect = frameEl.getBoundingClientRect();
+              hit = deepHit(ownerDoc, px - fRect.left, py - fRect.top);
+            }
+          }
+
+          if (!hit) return { ok: true, desc: '' };
+          if (hit === this || this.contains(hit) || (hit.contains && hit.contains(this))) {
+            return { ok: true, desc: '' };
+          }
+          // Check same-root label/wrapper association
+          if (this.id && hit.tagName && hit.tagName.toLowerCase() === 'label' && hit.htmlFor === this.id) {
+            return { ok: true, desc: '' };
+          }
+          const txt = (hit.innerText || hit.getAttribute?.('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 40);
+          const cls = typeof hit.className === 'string' && hit.className.trim()
+            ? '.' + hit.className.trim().split(/\\s+/).slice(0, 2).join('.')
+            : '';
+          const desc = '<' + (hit.tagName || 'el').toLowerCase() + (hit.id ? '#' + hit.id : '') + cls + '>' + (txt ? ' "' + txt + '"' : '');
+          return { ok: false, desc };
+        }`,
+        arguments: [{ value: point.x }, { value: point.y }],
+        returnByValue: true,
+      },
+      mainSessionId
+    );
+
+    const val = res.result?.value;
+    return val && !val.ok ? { occluded: true, blockerDesc: val.desc } : { occluded: false };
+  }
+
+  private gateDestructiveAction(
+    action: string,
+    targetLabel: string,
+    execute: () => Promise<Record<string, unknown>>,
+    bypassConfirm?: boolean
+  ): void {
+    if (bypassConfirm) return;
+    const reason = matchDestructiveAction(targetLabel, this.securityPolicy);
+    if (!reason) return;
+    const id = `conf-${this.nextConfirmId++}`;
+    const meta: PendingConfirmation = {
+      id,
+      action,
+      target: targetLabel,
+      reason,
+      createdAt: new Date().toISOString(),
+    };
+    this.pendingConfirmations.set(id, { meta, execute });
+    throw new Error(
+      `Confirmation required (${id}): ${reason} Run \`confirm ${id}\` to execute or \`deny ${id}\` to cancel.`
+    );
+  }
+
   /** Moves the glowing cursor visibly onto `target` and clicks like a human (never `page.click()`). */
   async click(
     targetExpr: string,
@@ -1105,6 +1340,8 @@ export class HumanBrowserController {
       speed?: number;
       seed?: number;
       label?: string;
+      force?: boolean;
+      confirmed?: boolean;
     } = {}
   ): Promise<{ clicked: string; point: Point; url: string }> {
     const target = this.ensureActiveTarget();
@@ -1120,6 +1357,12 @@ export class HumanBrowserController {
 
     const coords = parseCoordinateTarget(targetExpr);
     if (coords) {
+      this.gateDestructiveAction(
+        'click',
+        options.label ?? `${coords.x},${coords.y}`,
+        () => this.click(targetExpr, { ...options, confirmed: true }),
+        options.confirmed
+      );
       point = await this.moveCursorTo(coords.x, coords.y, {
         speed,
         seed: options.seed,
@@ -1128,14 +1371,38 @@ export class HumanBrowserController {
       labelText = `${point.x},${point.y}`;
     } else {
       const resolved = await this.resolveTargetElement(target.sessionId, targetExpr);
-      const visibleMetrics = await this.ensureVisibleWithHumanScroll(
+      labelText = resolved.displayName || targetExpr;
+      this.gateDestructiveAction(
+        'click',
+        labelText,
+        () => this.click(targetExpr, { ...options, confirmed: true }),
+        options.confirmed
+      );
+
+      let visibleMetrics = await this.ensureVisibleWithHumanScroll(
         target.sessionId,
         resolved,
         speed
       );
+      let aim = pickHumanTargetPoint(visibleMetrics.rect, prng);
 
-      const aim = pickHumanTargetPoint(visibleMetrics.rect, prng);
-      labelText = resolved.displayName || targetExpr;
+      if (!options.force) {
+        let occlusion = await this.checkPointOcclusion(target.sessionId, resolved, aim);
+        if (occlusion.occluded && visibleMetrics.rect.y < 180) {
+          // Try scrolling away from sticky top header once
+          await this.dispatchWheelBurst(target.sessionId, -180, 0, speed);
+          await sleep(80);
+          visibleMetrics = await this.measureObject(resolved.sessionId, resolved.objectId, target.sessionId);
+          aim = pickHumanTargetPoint(visibleMetrics.rect, prng);
+          occlusion = await this.checkPointOcclusion(target.sessionId, resolved, aim);
+        }
+        if (occlusion.occluded) {
+          throw new Error(
+            `Click blocked at (${aim.x}, ${aim.y}): target ${JSON.stringify(labelText)} is occluded by ${occlusion.blockerDesc}. Dismiss or scroll past the covering element (or pass --force).`
+          );
+        }
+      }
+
       point = await this.moveCursorTo(aim.x, aim.y, {
         speed,
         seed: options.seed,
@@ -1796,6 +2063,10 @@ export class HumanBrowserController {
     const cdp = this.requireCdp();
     const normalizedUrl =
       url === 'about:blank' || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url) ? url : `https://${url}`;
+    const policyCheck = checkUrlSecurity(normalizedUrl, this.securityPolicy);
+    if (!policyCheck.allowed) {
+      throw new Error(policyCheck.reason ?? `Navigation blocked by security policy: ${normalizedUrl}`);
+    }
     const created = await cdp.send<{ targetId: string }>('Target.createTarget', {
       url: normalizedUrl,
     });
@@ -1949,16 +2220,488 @@ export class HumanBrowserController {
     return manageWebStorage(this.requireCdp(), target.sessionId, kind, op, key, value);
   }
 
-  async saveState(filePath: string): Promise<{ filePath: string; cookieCount: number; originCount: number }> {
+  async saveState(
+    filePath: string,
+    passphrase?: string
+  ): Promise<{ filePath: string; cookieCount: number; originCount: number; encrypted: boolean }> {
     const target = this.ensureActiveTarget();
     await this.ensureSessionReady(target.sessionId);
-    return exportBrowserState(this.requireCdp(), target.sessionId, filePath);
+    return exportBrowserState(this.requireCdp(), target.sessionId, filePath, {
+      visitedOrigins: this.visitedOrigins,
+      passphrase,
+    });
   }
 
-  async loadState(filePath: string): Promise<{ filePath: string; cookieCount: number; originRestored: boolean }> {
+  async loadState(
+    filePath: string,
+    passphrase?: string
+  ): Promise<{ filePath: string; cookieCount: number; originsRestored: number; originRestored: boolean }> {
     const target = this.ensureActiveTarget();
     await this.ensureSessionReady(target.sessionId);
-    return importBrowserState(this.requireCdp(), target.sessionId, filePath);
+    const cdp = this.requireCdp();
+    const res = await importBrowserState(cdp, target.sessionId, filePath, { passphrase });
+
+    if (res.pendingOrigins.length > 0) {
+      // Auto-restore origin-scoped localStorage as soon as each origin is navigated to
+      await cdp.send(
+        'Page.addScriptToEvaluateOnNewDocument',
+        {
+          source: `(() => {
+            const map = ${JSON.stringify(res.pendingOrigins)};
+            const match = map.find((m) => m.origin === location.origin);
+            if (match) {
+              for (const item of match.localStorage) {
+                try { localStorage.setItem(item.name, item.value); } catch {}
+              }
+            }
+          })()`,
+        },
+        target.sessionId
+      );
+    }
+
+    return {
+      filePath: res.filePath,
+      cookieCount: res.cookieCount,
+      originsRestored: res.originsRestored,
+      originRestored: res.originRestored,
+    };
+  }
+
+  /** Finds element(s) by semantic locator (`role`, `text`, `label`, `placeholder`, `testid`, `css`) with `nth` & `within` scope and executes an action visibly. */
+  async find(
+    query: SemanticFindQuery,
+    action: 'click' | 'dblclick' | 'hover' | 'type' | 'check' | 'uncheck' | 'text',
+    options: { text?: string; clear?: boolean; submit?: boolean; speed?: number; force?: boolean } = {}
+  ): Promise<Record<string, unknown>> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    const cdp = this.requireCdp();
+    const speed = options.speed ?? this.defaultSpeed;
+
+    const found = await findSemanticElementObject(cdp, target.sessionId, query);
+    if (!found) {
+      throw new Error(
+        `No element matched find(${query.by}=${JSON.stringify(query.value)}${query.within ? ` within ${query.within}` : ''})`
+      );
+    }
+
+    const resolved: ResolvedTarget = {
+      objectId: found.objectId,
+      sessionId: target.sessionId,
+      displayName: found.label || query.value,
+      metrics: await this.measureObject(target.sessionId, found.objectId, target.sessionId),
+    };
+
+    if (action === 'text') {
+      const txtRes = await cdp.send<{ result?: { value?: string } }>(
+        'Runtime.callFunctionOn',
+        {
+          objectId: resolved.objectId,
+          functionDeclaration: `function() { return String(this.innerText ?? this.textContent ?? this.value ?? '').trim(); }`,
+          returnByValue: true,
+        },
+        target.sessionId
+      );
+      return {
+        text: txtRes.result?.value ?? '',
+        matchedIndex: found.matchedIndex,
+        totalMatches: found.totalMatches,
+      };
+    }
+
+    const vis = await this.ensureVisibleWithHumanScroll(target.sessionId, resolved, speed);
+    const aim = pickHumanTargetPoint(vis.rect);
+
+    if (action === 'hover') {
+      const pt = await this.moveCursorTo(aim.x, aim.y, {
+        speed,
+        targetWidth: vis.rect.width,
+        label: `Hover: ${resolved.displayName.slice(0, 22)}`,
+      });
+      await this.syncOverlayState(target.sessionId, { mode: 'idle', label: '' });
+      return { hovered: resolved.displayName, point: pt, matchedIndex: found.matchedIndex, totalMatches: found.totalMatches };
+    }
+
+    if (action === 'check' || action === 'uncheck') {
+      const desired = action === 'check';
+      if (vis.checked === desired) {
+        return { changed: false, checked: desired, matchedIndex: found.matchedIndex, totalMatches: found.totalMatches };
+      }
+    }
+
+    // Use coordinate click after scroll+hit-test verification on the matched element
+    if (!options.force) {
+      const occ = await this.checkPointOcclusion(target.sessionId, resolved, aim);
+      if (occ.occluded) {
+        throw new Error(
+          `Click blocked at (${aim.x}, ${aim.y}): matched element ${JSON.stringify(resolved.displayName)} is occluded by ${occ.blockerDesc}`
+        );
+      }
+    }
+
+    const clickOut = await this.click(`${aim.x},${aim.y}`, {
+      clickCount: action === 'dblclick' ? 2 : 1,
+      speed,
+      label: `${action}: ${resolved.displayName.slice(0, 20)}`,
+    });
+
+    if (action === 'type') {
+      const txt = options.text ?? '';
+      await this.syncOverlayState(target.sessionId, { mode: 'typing', label: 'Typing...' });
+      if (options.clear) {
+        await pressHumanKey(cdp, target.sessionId, 'Control+a', speed);
+        await pressHumanKey(cdp, target.sessionId, 'Backspace', speed);
+      }
+      await typeHumanText(cdp, target.sessionId, txt, { speed });
+      if (options.submit) {
+        await pressHumanKey(cdp, target.sessionId, 'Enter', speed);
+        await sleep(200);
+        await this.waitForPageSettle(target.sessionId, 8000);
+        await this.injectOrSyncOverlay(target.sessionId);
+      }
+      await this.syncOverlayState(target.sessionId, { mode: 'idle', label: '' });
+      return {
+        typed: txt,
+        target: resolved.displayName,
+        matchedIndex: found.matchedIndex,
+        totalMatches: found.totalMatches,
+        url: (await this.getPageMeta(target.sessionId)).url,
+      };
+    }
+
+    return {
+      ...clickOut,
+      matchedIndex: found.matchedIndex,
+      totalMatches: found.totalMatches,
+    };
+  }
+
+  /** Visibly clicks `targetExpr` and captures the resulting Chrome file download cleanly to `savePath`. */
+  async download(
+    targetExpr: string,
+    savePath?: string,
+    options: { speed?: number; timeoutMs?: number } = {}
+  ): Promise<DownloadResult> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    const cdp = this.requireCdp();
+    const timeoutMs = options.timeoutMs ?? 25_000;
+
+    const absTarget = savePath ? path.resolve(savePath) : path.join(os.tmpdir(), 'cbh-downloads');
+    const isDirTarget = !savePath || !path.extname(absTarget);
+    const downloadDir = isDirTarget ? absTarget : path.dirname(absTarget);
+    fs.mkdirSync(downloadDir, { recursive: true });
+
+    const beforeGuids = new Set(this.activeDownloads.keys());
+    await cdp.send('Browser.setDownloadBehavior', {
+      behavior: 'allowAndName',
+      downloadPath: downloadDir,
+      eventsEnabled: true,
+    });
+
+    await this.click(targetExpr, { speed: options.speed, label: 'Downloading...' });
+
+    const deadline = Date.now() + timeoutMs;
+    let dl: DownloadResult | undefined;
+
+    while (Date.now() < deadline) {
+      for (const [guid, item] of this.activeDownloads.entries()) {
+        if (!beforeGuids.has(guid)) {
+          dl = item;
+          break;
+        }
+      }
+      if (dl && dl.filePath && (dl.state === 'completed' || dl.state === 'canceled')) {
+        // Browser.setDownloadBehavior allowAndName names the file by guid inside downloadDir
+        const guidPath = path.join(downloadDir, dl.guid);
+        const actualPath = fs.existsSync(dl.filePath)
+          ? dl.filePath
+          : fs.existsSync(guidPath)
+            ? guidPath
+            : '';
+        if (actualPath) {
+          const finalPath = isDirTarget
+            ? path.join(downloadDir, dl.suggestedFilename || path.basename(actualPath))
+            : absTarget;
+          if (actualPath !== finalPath) {
+            if (fs.existsSync(finalPath)) fs.unlinkSync(finalPath);
+            fs.renameSync(actualPath, finalPath);
+          }
+          dl.filePath = finalPath;
+          return dl;
+        }
+      }
+      await sleep(80);
+    }
+
+    throw new Error(`Timed out waiting for download triggered by ${targetExpr}`);
+  }
+
+  /** Exports the current Chrome page as a PDF document (`Page.printToPDF`). */
+  async pdf(
+    filePath: string,
+    options: { landscape?: boolean; printBackground?: boolean } = {}
+  ): Promise<{ filePath: string; bytes: number }> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    const res = await this.requireCdp().send<{ data: string }>(
+      'Page.printToPDF',
+      {
+        landscape: Boolean(options.landscape),
+        printBackground: options.printBackground !== false,
+        preferCSSPageSize: true,
+      },
+      target.sessionId
+    );
+    const absPath = path.resolve(filePath);
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    const buf = Buffer.from(res.data, 'base64');
+    fs.writeFileSync(absPath, buf);
+    return { filePath: absPath, bytes: buf.length };
+  }
+
+  /** Extracts clean reader-mode article/main text without nav/script/footer clutter. */
+  async read(): Promise<{ url: string; title: string; text: string; wordCount: number }> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    return extractReadableText(this.requireCdp(), target.sessionId);
+  }
+
+  /** Reads or writes clipboard content cleanly in the active browser origin. */
+  async clipboard(op: 'read' | 'write', text?: string): Promise<{ text: string }> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    const cdp = this.requireCdp();
+    const meta = await this.getPageMeta(target.sessionId);
+
+    try {
+      const origin = new URL(meta.url).origin;
+      if (origin && origin !== 'null') {
+        await cdp.send('Browser.grantPermissions', {
+          origin,
+          permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'],
+        });
+      }
+    } catch {
+      // ignore on about:blank or non-http
+    }
+
+    if (op === 'write') {
+      const value = text ?? '';
+      this.clipboardBuffer = value;
+      await cdp
+        .send(
+          'Runtime.evaluate',
+          {
+            expression: `(async () => {
+              const txt = ${JSON.stringify(value)};
+              try {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                  await navigator.clipboard.writeText(txt);
+                  return true;
+                }
+              } catch {}
+              const ta = document.createElement('textarea');
+              ta.value = txt;
+              ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;';
+              document.body.appendChild(ta);
+              ta.select();
+              try { document.execCommand('copy'); } catch {}
+              ta.remove();
+              return true;
+            })()`,
+            awaitPromise: true,
+            returnByValue: true,
+          },
+          target.sessionId
+        )
+        .catch(() => {});
+      return { text: value };
+    }
+
+    const res = await cdp
+      .send<{ result?: { value?: string | null } }>(
+        'Runtime.evaluate',
+        {
+          expression: `(async () => {
+            try {
+              if (navigator.clipboard && navigator.clipboard.readText) {
+                return await navigator.clipboard.readText();
+              }
+            } catch {}
+            return null;
+          })()`,
+          awaitPromise: true,
+          returnByValue: true,
+        },
+        target.sessionId
+      )
+      .catch(() => ({ result: { value: null } }));
+
+    return { text: res.result?.value ?? this.clipboardBuffer };
+  }
+
+  async setViewport(width: number, height: number, deviceScaleFactor = 1, mobile = false): Promise<Record<string, unknown>> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    await this.requireCdp().send(
+      'Emulation.setDeviceMetricsOverride',
+      { width, height, deviceScaleFactor, mobile },
+      target.sessionId
+    );
+    return { width, height, deviceScaleFactor, mobile };
+  }
+
+  async setGeo(latitude: number, longitude: number, accuracy = 25): Promise<Record<string, unknown>> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    await this.requireCdp().send(
+      'Emulation.setGeolocationOverride',
+      { latitude, longitude, accuracy },
+      target.sessionId
+    );
+    return { latitude, longitude, accuracy };
+  }
+
+  async setTimezone(timezoneId: string): Promise<{ timezoneId: string }> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    await this.requireCdp().send('Emulation.setTimezoneOverride', { timezoneId }, target.sessionId);
+    return { timezoneId };
+  }
+
+  async setMedia(colorScheme: 'dark' | 'light' | 'no-preference', reducedMotion = false): Promise<Record<string, unknown>> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    const features = [
+      { name: 'prefers-color-scheme', value: colorScheme },
+      ...(reducedMotion ? [{ name: 'prefers-reduced-motion', value: 'reduce' }] : []),
+    ];
+    await this.requireCdp().send(
+      'Emulation.setEmulatedMedia',
+      { features },
+      target.sessionId
+    );
+    return { colorScheme, reducedMotion };
+  }
+
+  async routeNetwork(rule: Omit<NetworkRouteRule, 'id'>): Promise<NetworkRouteRule> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    const sids = Array.from(this.targets.values()).map((t) => t.sessionId);
+    return this.networkInterceptor.addRoute(this.requireCdp(), sids, rule);
+  }
+
+  async unrouteNetwork(urlPatternOrId?: string): Promise<{ removed: number; remaining: number }> {
+    const sids = Array.from(this.targets.values()).map((t) => t.sessionId);
+    return this.networkInterceptor.removeRoute(this.requireCdp(), sids, urlPatternOrId);
+  }
+
+  async blockNetworkUrls(patterns: string[]): Promise<{ blocked: string[] }> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    const sids = Array.from(this.targets.values()).map((t) => t.sessionId);
+    return { blocked: await this.networkInterceptor.setBlockedUrls(this.requireCdp(), sids, patterns) };
+  }
+
+  async getNetworkResponseBody(requestId: string): Promise<{ body: string; base64Encoded: boolean }> {
+    const target = this.ensureActiveTarget();
+    return fetchNetworkResponseBody(this.requireCdp(), target.sessionId, requestId);
+  }
+
+  async diffSnapshot(): Promise<SnapshotDiffResult> {
+    const prev = this.lastSnapshotText || this.previousSnapshotText;
+    const snap = await this.snapshot();
+    return computeSnapshotDiff(prev, snap.text);
+  }
+
+  async diffUrl(url1: string, url2: string): Promise<SnapshotDiffResult> {
+    await this.open(url1);
+    const s1 = await this.snapshot();
+    await this.open(url2);
+    const s2 = await this.snapshot();
+    return computeSnapshotDiff(s1.text, s2.text);
+  }
+
+  async recordStart(outputPath: string, fps = 12): Promise<{ outputPath: string; framesDir: string }> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    return this.recorder.start(this.requireCdp(), target.sessionId, outputPath, { fps });
+  }
+
+  async recordStop(): Promise<RecordingResult> {
+    return this.recorder.stop(this.requireCdp());
+  }
+
+  setSecurityPolicy(policy: SecurityPolicy): SecurityPolicy {
+    this.securityPolicy = { ...this.securityPolicy, ...policy };
+    return { ...this.securityPolicy };
+  }
+
+  getSecurityPolicy(): SecurityPolicy {
+    return { ...this.securityPolicy };
+  }
+
+  listPendingConfirmations(): PendingConfirmation[] {
+    return Array.from(this.pendingConfirmations.values()).map((p) => p.meta);
+  }
+
+  async confirmPendingAction(id: string): Promise<Record<string, unknown>> {
+    const pending = this.pendingConfirmations.get(id);
+    if (!pending) {
+      throw new Error(`No pending confirmation found with id "${id}".`);
+    }
+    this.pendingConfirmations.delete(id);
+    return pending.execute();
+  }
+
+  denyPendingAction(id: string): { denied: boolean; id: string } {
+    const existed = this.pendingConfirmations.delete(id);
+    return { denied: existed, id };
+  }
+
+  authSave(
+    name: string,
+    url: string,
+    username: string,
+    password: string,
+    passphrase?: string
+  ): { saved: string; filePath: string } {
+    const pass = passphrase ?? process.env.CURSOR_BROWSER_VAULT_KEY ?? '';
+    const filePath = saveVaultEntry(
+      { name, url, username, password, createdAt: new Date().toISOString() },
+      pass
+    );
+    return { saved: name, filePath };
+  }
+
+  async authLogin(
+    name: string,
+    options: { passphrase?: string; usernameSelector?: string; passwordSelector?: string; speed?: number } = {}
+  ): Promise<{ loggedIn: string; url: string }> {
+    const pass = options.passphrase ?? process.env.CURSOR_BROWSER_VAULT_KEY ?? '';
+    const entry = loadVaultEntry(name, pass);
+    await this.open(entry.url);
+    const userSel =
+      options.usernameSelector ??
+      'css:input[type="email"], input[name*="user" i], input[name*="email" i], input[type="text"]';
+    const passSel = options.passwordSelector ?? 'css:input[type="password"]';
+    await this.type(userSel, entry.username, { clear: true, speed: options.speed });
+    const out = await this.type(passSel, entry.password, {
+      clear: true,
+      submit: true,
+      speed: options.speed,
+    });
+    return { loggedIn: name, url: out.url };
+  }
+
+  authList(): string[] {
+    return listVaultEntries();
+  }
+
+  authDelete(name: string): boolean {
+    return deleteVaultEntry(name);
   }
 
   getConsoleLogs(clear = false): ConsoleEntry[] {

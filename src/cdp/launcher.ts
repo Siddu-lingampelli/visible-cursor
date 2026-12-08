@@ -10,6 +10,8 @@ export interface LaunchChromeOptions {
   cdpPort?: number;
   width?: number;
   height?: number;
+  proxy?: string;
+  proxyBypass?: string;
   startUrl?: string;
   extraArgs?: string[];
 }
@@ -187,6 +189,8 @@ export async function launchHeadedChrome(options: LaunchChromeOptions): Promise<
     '--disable-backgrounding-occluded-windows',
     '--disable-renderer-backgrounding',
     '--disable-blink-features=AutomationControlled',
+    ...(options.proxy ? [`--proxy-server=${options.proxy}`] : []),
+    ...(options.proxyBypass ? [`--proxy-bypass-list=${options.proxyBypass}`] : []),
     ...(options.extraArgs ?? []),
     options.startUrl ?? 'about:blank',
   ];

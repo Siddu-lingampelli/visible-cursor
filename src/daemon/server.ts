@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { HumanBrowserController, type SearchEngine } from '../browser/controller.js';
-import type { BrowserCookie, DaemonResponse, SessionMetadata } from '../types.js';
+import type { BrowserCookie, DaemonResponse, SecurityPolicy, SemanticLocatorBy, SessionMetadata } from '../types.js';
 import { getProfileDirPath, getSessionFilePath, sanitizeSessionName } from './paths.js';
 
 interface ActionRequest {
@@ -67,6 +67,8 @@ async function dispatchAction(
       return await controller.click(String(args.target), {
         button: (args.button as 'left' | 'right' | 'middle') ?? 'left',
         clickCount: args.clickCount === 2 ? 2 : 1,
+        force: Boolean(args.force),
+        confirmed: Boolean(args.confirmed),
         speed,
         seed,
       });
@@ -190,9 +192,132 @@ async function dispatchAction(
         ),
       };
     case 'stateSave':
-      return await controller.saveState(String(args.filePath));
+      return await controller.saveState(
+        String(args.filePath),
+        args.passphrase ? String(args.passphrase) : undefined
+      );
     case 'stateLoad':
-      return await controller.loadState(String(args.filePath));
+      return await controller.loadState(
+        String(args.filePath),
+        args.passphrase ? String(args.passphrase) : undefined
+      );
+    case 'find':
+      return await controller.find(
+        {
+          by: (args.by as SemanticLocatorBy) ?? 'text',
+          value: String(args.value ?? ''),
+          nth: typeof args.nth === 'number' ? args.nth : undefined,
+          within: args.within ? String(args.within) : undefined,
+        },
+        (args.findAction as 'click' | 'dblclick' | 'hover' | 'type' | 'check' | 'uncheck' | 'text') ?? 'click',
+        {
+          text: args.text !== undefined ? String(args.text) : undefined,
+          clear: Boolean(args.clear),
+          submit: Boolean(args.submit),
+          force: Boolean(args.force),
+          speed,
+        }
+      );
+    case 'download':
+      return (await controller.download(
+        String(args.target),
+        args.savePath ? String(args.savePath) : undefined,
+        {
+          speed,
+          timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+        }
+      )) as unknown as Record<string, unknown>;
+    case 'pdf':
+      return await controller.pdf(String(args.filePath), {
+        landscape: Boolean(args.landscape),
+        printBackground: args.printBackground !== false,
+      });
+    case 'read':
+      return await controller.read();
+    case 'clipboard':
+      return await controller.clipboard(
+        (args.op as 'read' | 'write') ?? 'read',
+        args.text !== undefined ? String(args.text) : undefined
+      );
+    case 'setViewport':
+      return await controller.setViewport(
+        Number(args.width ?? 1280),
+        Number(args.height ?? 800),
+        typeof args.scale === 'number' ? args.scale : 1,
+        Boolean(args.mobile)
+      );
+    case 'setGeo':
+      return await controller.setGeo(
+        Number(args.latitude),
+        Number(args.longitude),
+        typeof args.accuracy === 'number' ? args.accuracy : 25
+      );
+    case 'setTimezone':
+      return await controller.setTimezone(String(args.timezoneId));
+    case 'setMedia':
+      return await controller.setMedia(
+        (args.colorScheme as 'dark' | 'light' | 'no-preference') ?? 'dark',
+        Boolean(args.reducedMotion)
+      );
+    case 'networkRoute':
+      return (await controller.routeNetwork({
+        urlPattern: String(args.urlPattern ?? '*'),
+        abort: Boolean(args.abort),
+        status: typeof args.status === 'number' ? args.status : undefined,
+        body: args.body !== undefined ? String(args.body) : undefined,
+        contentType: args.contentType ? String(args.contentType) : undefined,
+        headers: (args.headers as Record<string, string> | undefined) ?? undefined,
+      })) as unknown as Record<string, unknown>;
+    case 'networkUnroute':
+      return await controller.unrouteNetwork(
+        args.urlPattern ? String(args.urlPattern) : undefined
+      );
+    case 'networkBlock':
+      return await controller.blockNetworkUrls(
+        Array.isArray(args.patterns) ? args.patterns.map(String) : []
+      );
+    case 'networkBody':
+      return await controller.getNetworkResponseBody(String(args.requestId));
+    case 'diffSnapshot':
+      return (await controller.diffSnapshot()) as unknown as Record<string, unknown>;
+    case 'diffUrl':
+      return (await controller.diffUrl(String(args.url1), String(args.url2))) as unknown as Record<string, unknown>;
+    case 'recordStart':
+      return await controller.recordStart(
+        String(args.outputPath),
+        typeof args.fps === 'number' ? args.fps : 12
+      );
+    case 'recordStop':
+      return (await controller.recordStop()) as unknown as Record<string, unknown>;
+    case 'setPolicy':
+      return controller.setSecurityPolicy((args.policy as SecurityPolicy) ?? {}) as unknown as Record<string, unknown>;
+    case 'getPolicy':
+      return controller.getSecurityPolicy() as unknown as Record<string, unknown>;
+    case 'pendingConfirms':
+      return { pending: controller.listPendingConfirmations() };
+    case 'confirm':
+      return await controller.confirmPendingAction(String(args.id));
+    case 'deny':
+      return controller.denyPendingAction(String(args.id));
+    case 'authSave':
+      return controller.authSave(
+        String(args.name),
+        String(args.url),
+        String(args.username),
+        String(args.password),
+        args.passphrase ? String(args.passphrase) : undefined
+      );
+    case 'authLogin':
+      return await controller.authLogin(String(args.name), {
+        passphrase: args.passphrase ? String(args.passphrase) : undefined,
+        usernameSelector: args.usernameSelector ? String(args.usernameSelector) : undefined,
+        passwordSelector: args.passwordSelector ? String(args.passwordSelector) : undefined,
+        speed,
+      });
+    case 'authList':
+      return { profiles: controller.authList() };
+    case 'authDelete':
+      return { deleted: controller.authDelete(String(args.name)) };
     case 'console':
       return { entries: controller.getConsoleLogs(Boolean(args.clear)) };
     case 'errors':
@@ -230,6 +355,18 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
     typeof flags.profile === 'string' ? flags.profile : getProfileDirPath(session);
   const speed = typeof flags.speed === 'string' ? Number(flags.speed) || 1.0 : 1.0;
 
+  const splitCsv = (val: unknown): string[] | undefined =>
+    typeof val === 'string' && val.trim()
+      ? val.split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
+
+  const securityPolicy: SecurityPolicy = {
+    allowedDomains: splitCsv(flags['allowed-domains'] ?? process.env.CURSOR_BROWSER_ALLOWED_DOMAINS),
+    blockedDomains: splitCsv(flags['blocked-domains'] ?? process.env.CURSOR_BROWSER_BLOCKED_DOMAINS),
+    confirmActions: splitCsv(flags['confirm-actions'] ?? process.env.CURSOR_BROWSER_CONFIRM_ACTIONS),
+    guardDestructive: Boolean(flags['guard-destructive']),
+  };
+
   const controller = new HumanBrowserController();
   const launchInfo = await controller.start({
     session,
@@ -238,6 +375,9 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
     cdpPort: typeof flags.cdp === 'string' ? Number(flags.cdp) : undefined,
     autoConnect: Boolean(flags['auto-connect']),
     autoDialog: !Boolean(flags['no-auto-dialog']),
+    proxy: typeof flags.proxy === 'string' ? flags.proxy : process.env.CURSOR_BROWSER_PROXY,
+    proxyBypass: typeof flags['proxy-bypass'] === 'string' ? flags['proxy-bypass'] : undefined,
+    securityPolicy,
     width: typeof flags.width === 'string' ? Number(flags.width) : undefined,
     height: typeof flags.height === 'string' ? Number(flags.height) : undefined,
     speed,

@@ -263,6 +263,45 @@ const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: 'browser_find',
+    description:
+      'Find element(s) by semantic locator (role, text, label, placeholder, testid, css) with optional nth index and parent container selector, then act visibly.',
+    parameters: {
+      type: 'object',
+      properties: {
+        by: { type: 'string', enum: ['role', 'text', 'label', 'placeholder', 'testid', 'css'] },
+        value: { type: 'string' },
+        action: { type: 'string', enum: ['click', 'hover', 'type', 'check', 'uncheck', 'text'] },
+        nth: { type: 'number' },
+        within: { type: 'string' },
+        text: { type: 'string' },
+      },
+      required: ['by', 'value'],
+    },
+  },
+  {
+    name: 'browser_read',
+    description: 'Extract clean reader-mode article/main text from the active page.',
+    parameters: { type: 'object', properties: {} },
+  },
+  {
+    name: 'browser_download',
+    description: 'Visibly click a download link/button and wait for the saved file.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string' },
+        savePath: { type: 'string' },
+      },
+      required: ['target'],
+    },
+  },
+  {
+    name: 'browser_diff',
+    description: 'Check what changed on the page since the previous snapshot.',
+    parameters: { type: 'object', properties: {} },
+  },
+  {
     name: 'browser_tab',
     description: 'List, open, switch, or close Chrome tabs.',
     parameters: {
@@ -455,13 +494,14 @@ export async function runAgentTask(
 
   let finalUrl = '';
   let stepsExecuted = 0;
+  let useVision = Boolean(options.vision);
 
   for (let step = 1; step <= maxSteps; step++) {
     const snap = await transport.callAction<SnapshotResult>('snapshot', { includeContext: true });
     finalUrl = snap.url;
 
     let screenshotBase64: string | undefined;
-    if (options.vision) {
+    if (useVision) {
       const shot = await transport.callAction<{ base64: string }>('screenshot', { annotate: true });
       screenshotBase64 = shot.base64;
     }
@@ -469,35 +509,54 @@ export async function runAgentTask(
     const observationText = `Goal: ${options.goal}\nStep ${step}/${maxSteps}\nCurrent browser state:\n${snap.text}`;
     const compactLabel = `[Earlier step ${step} state: ${snap.url} (${snap.title})]`;
 
-    let decision: AgentTurnDecision;
-    if (customDecider) {
-      decision = await customDecider([observationText]);
-    } else if (providerCfg!.provider === 'anthropic') {
-      // Compact older user snapshot turns to keep multi-step reasoning fast and focused
-      for (const msg of anthropicHistory) {
-        if (msg.role === 'user' && Array.isArray(msg.content)) {
-          const first = msg.content[0] as { type?: string; text?: string } | undefined;
-          if (first?.type === 'text' && first.text?.startsWith('Goal:')) {
-            msg.content = [{ type: 'text', text: first.text.split('\n')[1] + ' (snapshot compacted)' }];
+    const invokeModelWithVisionFallback = async (): Promise<AgentTurnDecision> => {
+      if (customDecider) {
+        return await customDecider([observationText]);
+      }
+      if (providerCfg!.provider === 'anthropic') {
+        for (const msg of anthropicHistory) {
+          if (msg.role === 'user' && Array.isArray(msg.content)) {
+            const first = msg.content[0] as { type?: string; text?: string } | undefined;
+            if (first?.type === 'text' && first.text?.startsWith('Goal:')) {
+              msg.content = [{ type: 'text', text: first.text.split('\n')[1] + ' (snapshot compacted)' }];
+            }
           }
         }
+        const content: Array<Record<string, unknown>> = [{ type: 'text', text: observationText }];
+        if (screenshotBase64) {
+          content.push({
+            type: 'image',
+            source: { type: 'base64', media_type: 'image/png', data: screenshotBase64 },
+          });
+        }
+        anthropicHistory.push({ role: 'user', content });
+        try {
+          const dec = await callAnthropic(providerCfg!, anthropicHistory);
+          const assistantBlocks: Array<Record<string, unknown>> = [];
+          if (dec.text) assistantBlocks.push({ type: 'text', text: dec.text });
+          for (const tc of dec.toolCalls) {
+            assistantBlocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.args });
+          }
+          anthropicHistory.push({ role: 'assistant', content: assistantBlocks });
+          return dec;
+        } catch (err) {
+          if (useVision && /image|vision|multimodal/i.test(String(err))) {
+            useVision = false;
+            anthropicHistory.pop();
+            anthropicHistory.push({ role: 'user', content: [{ type: 'text', text: observationText }] });
+            const dec = await callAnthropic(providerCfg!, anthropicHistory);
+            const assistantBlocks: Array<Record<string, unknown>> = [];
+            if (dec.text) assistantBlocks.push({ type: 'text', text: dec.text });
+            for (const tc of dec.toolCalls) {
+              assistantBlocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.args });
+            }
+            anthropicHistory.push({ role: 'assistant', content: assistantBlocks });
+            return dec;
+          }
+          throw err;
+        }
       }
-      const content: Array<Record<string, unknown>> = [{ type: 'text', text: observationText }];
-      if (screenshotBase64) {
-        content.push({
-          type: 'image',
-          source: { type: 'base64', media_type: 'image/png', data: screenshotBase64 },
-        });
-      }
-      anthropicHistory.push({ role: 'user', content });
-      decision = await callAnthropic(providerCfg!, anthropicHistory);
-      const assistantBlocks: Array<Record<string, unknown>> = [];
-      if (decision.text) assistantBlocks.push({ type: 'text', text: decision.text });
-      for (const tc of decision.toolCalls) {
-        assistantBlocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.args });
-      }
-      anthropicHistory.push({ role: 'assistant', content: assistantBlocks });
-    } else {
+
       for (const msg of openAiHistory) {
         if (msg.role === 'user' && msg._compactLabel) {
           msg.content = msg._compactLabel;
@@ -511,16 +570,34 @@ export async function runAgentTask(
           ]
         : observationText;
       openAiHistory.push({ role: 'user', content: userContent, _compactLabel: compactLabel });
-      decision = await callOpenAiCompatible(
-        providerCfg!,
-        openAiHistory.map(({ _compactLabel: _c, ...rest }) => rest)
-      );
+      let dec: AgentTurnDecision;
+      try {
+        dec = await callOpenAiCompatible(
+          providerCfg!,
+          openAiHistory.map(({ _compactLabel: _c, ...rest }) => rest)
+        );
+      } catch (err) {
+        if (useVision && /image|vision|multimodal/i.test(String(err))) {
+          useVision = false;
+          openAiHistory[openAiHistory.length - 1] = {
+            role: 'user',
+            content: observationText,
+            _compactLabel: compactLabel,
+          };
+          dec = await callOpenAiCompatible(
+            providerCfg!,
+            openAiHistory.map(({ _compactLabel: _c, ...rest }) => rest)
+          );
+        } else {
+          throw err;
+        }
+      }
       openAiHistory.push({
         role: 'assistant',
-        content: decision.text ?? null,
-        ...(decision.toolCalls.length > 0
+        content: dec.text ?? null,
+        ...(dec.toolCalls.length > 0
           ? {
-              tool_calls: decision.toolCalls.map((tc) => ({
+              tool_calls: dec.toolCalls.map((tc) => ({
                 id: tc.id,
                 type: 'function',
                 function: { name: tc.name, arguments: JSON.stringify(tc.args) },
@@ -528,7 +605,10 @@ export async function runAgentTask(
             }
           : {}),
       });
-    }
+      return dec;
+    };
+
+    const decision = await invokeModelWithVisionFallback();
 
     if (decision.toolCalls.length === 0) {
       return {
@@ -653,6 +733,44 @@ export async function runAgentTask(
               attr: tc.args.attr,
             });
             resultText = String(res.value ?? '').slice(0, 4000);
+            break;
+          }
+          case 'browser_find': {
+            const res = await transport.callAction('find', {
+              by: tc.args.by ?? 'text',
+              value: tc.args.value,
+              findAction: tc.args.action ?? 'click',
+              nth: tc.args.nth,
+              within: tc.args.within,
+              text: tc.args.text,
+              ...speedArg,
+            });
+            resultText = JSON.stringify(res);
+            break;
+          }
+          case 'browser_read': {
+            const res = await transport.callAction<{ title: string; wordCount: number; text: string }>(
+              'read',
+              {}
+            );
+            resultText = `${res.title} (${res.wordCount} words)\n${res.text.slice(0, 4000)}`;
+            break;
+          }
+          case 'browser_download': {
+            const res = await transport.callAction('download', {
+              target: tc.args.target,
+              savePath: tc.args.savePath,
+              ...speedArg,
+            });
+            resultText = JSON.stringify(res);
+            break;
+          }
+          case 'browser_diff': {
+            const res = await transport.callAction<{ summary: string; diffText: string }>(
+              'diffSnapshot',
+              {}
+            );
+            resultText = `${res.summary}\n${res.diffText.slice(0, 2000)}`;
             break;
           }
           case 'browser_tab': {

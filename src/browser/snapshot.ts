@@ -1,6 +1,12 @@
 import type { CdpClient } from '../cdp/client.js';
 import { CURSOR_HOST_ID } from '../cursor/overlay.js';
-import type { Rect, SnapshotElement, SnapshotResult } from '../types.js';
+import type {
+  Rect,
+  SemanticFindQuery,
+  SnapshotDiffResult,
+  SnapshotElement,
+  SnapshotResult,
+} from '../types.js';
 
 interface AxValue {
   type?: string;
@@ -74,6 +80,10 @@ function asString(val?: AxValue): string {
   return String(val.value).replace(/\s+/g, ' ').trim();
 }
 
+/**
+ * Collects visible interactive elements across the page, open Shadow DOM roots,
+ * and accessible same-origin iframes in true visual reading order.
+ */
 async function collectVisualDomElements(
   cdp: CdpClient,
   sessionId: string,
@@ -116,17 +126,30 @@ async function collectVisualDomElements(
         const records = [];
         const seenElements = new Set();
 
+        const queryDeep = (root, sel) => {
+          const out = [];
+          const visit = (node) => {
+            if (!node || !node.querySelectorAll) return;
+            for (const el of node.querySelectorAll(sel)) out.push(el);
+            for (const host of node.querySelectorAll('*')) {
+              if (host.shadowRoot) visit(host.shadowRoot);
+            }
+          };
+          visit(root);
+          return out;
+        };
+
         const walkDoc = (doc, offX, offY, frameIndex) => {
           const view = doc.defaultView || window;
-          const nodes = doc.querySelectorAll(selector);
+          const nodes = queryDeep(doc, selector);
           for (const el of nodes) {
             if (seenElements.has(el)) continue;
             seenElements.add(el);
 
-            if (el.id === ${JSON.stringify(CURSOR_HOST_ID)} || el.closest('#' + ${JSON.stringify(CURSOR_HOST_ID)})) {
+            if (el.id === ${JSON.stringify(CURSOR_HOST_ID)} || el.closest?.('#' + ${JSON.stringify(CURSOR_HOST_ID)})) {
               continue;
             }
-            if (el.closest('#__cbh_annotations__') || el.closest('#__cbh_highlight__') || el.closest('[aria-hidden="true"]')) {
+            if (el.closest?.('#__cbh_annotations__, #__cbh_highlight__, [aria-hidden="true"]')) {
               continue;
             }
 
@@ -167,7 +190,6 @@ async function collectVisualDomElements(
               }
             }
 
-            // Skip generic tiny icon links with zero text unless search/input
             const rawText = (
               el.getAttribute('aria-label') ||
               el.getAttribute('placeholder') ||
@@ -183,8 +205,6 @@ async function collectVisualDomElements(
             if (!name && role !== 'textbox' && role !== 'searchbox' && role !== 'combobox' && !isFileInput) {
               continue;
             }
-
-            // De-noise repetitive sponsored feedback buttons on shopping sites
             if (/^leave feedback on sponsored/i.test(name)) continue;
 
             const value =
@@ -199,7 +219,7 @@ async function collectVisualDomElements(
 
             const absX = Math.round((box.left + offX) * 10) / 10;
             const absY = Math.round((box.top + offY) * 10) / 10;
-            const isFooter = Boolean(el.closest('footer, [role="contentinfo"], #navFooter'));
+            const isFooter = Boolean(el.closest?.('footer, [role="contentinfo"], #navFooter'));
             const isHeaderSearch = role === 'searchbox' || (role === 'textbox' && /search/i.test(name + ' ' + (description || '')));
             const inMainViewport = absY >= -40 && absY <= (window.innerHeight || 850) * 1.8;
 
@@ -233,7 +253,7 @@ async function collectVisualDomElements(
           }
 
           let fIdx = frameIndex ? frameIndex : 1;
-          for (const fr of Array.from(doc.querySelectorAll('iframe'))) {
+          for (const fr of queryDeep(doc, 'iframe')) {
             try {
               if (!fr.contentDocument) continue;
               const fStyle = view.getComputedStyle(fr);
@@ -247,11 +267,6 @@ async function collectVisualDomElements(
 
         walkDoc(document, 0, 0, undefined);
 
-        // Visual reading order:
-        // 0: Search inputs at top so searchbars are always @e1/@e2
-        // 1: Non-footer elements inside/near viewport, sorted top-to-bottom then left-to-right
-        // 2: Non-footer elements further down the page
-        // 3: Footer links last
         records.sort((a, b) => {
           const tier = (r) => {
             if (r.isHeaderSearch && r.rect.y < 260) return 0;
@@ -383,7 +398,7 @@ async function collectOopifAxNodes(
 
 /**
  * Extracts a fast, visual-ordered snapshot of interactive elements on the active Chrome page
- * (plus same-origin & out-of-process iframes), assigning `@e1`, `@e2`, ... refs.
+ * (piercing open Shadow DOM, same-origin iframes, and out-of-process iframes).
  */
 export async function captureAccessibilitySnapshot(
   cdp: CdpClient,
@@ -432,10 +447,8 @@ export async function captureAccessibilitySnapshot(
     lines.push(`${item.key} [${item.role}]${labelPart}${extraPart}`);
   }
 
-  // Append elements from any cross-origin out-of-process iframe sessions
   let nextCounter = elements.length + 1;
-  let oopifIdx =
-    Math.max(0, ...elements.map((e) => e.frameIndex ?? 0)) + 1;
+  let oopifIdx = Math.max(0, ...elements.map((e) => e.frameIndex ?? 0)) + 1;
   const iframes = options.iframeSessions ?? [];
   for (const frame of iframes) {
     if (elements.length >= maxItems) break;
@@ -466,6 +479,279 @@ export async function captureAccessibilitySnapshot(
     title: domSnap.title,
     elements,
     text: lines.join('\n'),
+  };
+}
+
+/**
+ * Resolves a semantic locator (`role`, `text`, `label`, `placeholder`, `testid`, `css`)
+ * optionally scoped inside a parent selector (`within`) and selecting the `nth` (0-based) match.
+ * Pierces open Shadow DOM and accessible same-origin iframes.
+ */
+export async function findSemanticElementObject(
+  cdp: CdpClient,
+  sessionId: string,
+  query: SemanticFindQuery
+): Promise<{ objectId: string; totalMatches: number; matchedIndex: number; label: string } | null> {
+  const evalRes = await cdp.send<{
+    result?: { value?: { total: number; index: number; label: string } };
+  }>(
+    'Runtime.evaluate',
+    {
+      expression: `(() => {
+        const q = ${JSON.stringify(query)};
+        const storeSym = Symbol.for('cbh.findMatch');
+
+        const queryDeep = (root, sel) => {
+          const out = [];
+          const visit = (node) => {
+            if (!node || !node.querySelectorAll) return;
+            try {
+              for (const el of node.querySelectorAll(sel)) out.push(el);
+            } catch {}
+            for (const host of node.querySelectorAll('*')) {
+              if (host.shadowRoot) visit(host.shadowRoot);
+            }
+          };
+          visit(root);
+          return out;
+        };
+
+        const collectDocs = (doc) => {
+          const docs = [doc];
+          for (const fr of queryDeep(doc, 'iframe')) {
+            try {
+              if (fr.contentDocument) docs.push(...collectDocs(fr.contentDocument));
+            } catch {}
+          }
+          return docs;
+        };
+
+        const docs = collectDocs(document);
+        let roots = docs;
+        if (q.within) {
+          roots = [];
+          for (const doc of docs) {
+            roots.push(...queryDeep(doc, q.within));
+          }
+          if (roots.length === 0) return { total: 0, index: -1, label: '' };
+        }
+
+        const isVisible = (el) => {
+          const doc = el.ownerDocument || document;
+          const view = doc.defaultView || window;
+          const style = view.getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          const rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        };
+
+        const inferRole = (el) => {
+          const explicit = (el.getAttribute('role') || '').toLowerCase();
+          if (explicit) return explicit;
+          const tag = el.tagName.toLowerCase();
+          if (tag === 'a') return 'link';
+          if (tag === 'button') return 'button';
+          if (tag === 'select') return 'combobox';
+          if (tag === 'textarea') return 'textbox';
+          if (tag === 'input') {
+            const t = (el.type || 'text').toLowerCase();
+            if (t === 'search') return 'searchbox';
+            if (t === 'checkbox') return 'checkbox';
+            if (t === 'radio') return 'radio';
+            if (t === 'submit' || t === 'button' || t === 'reset') return 'button';
+            return 'textbox';
+          }
+          return '';
+        };
+
+        const needle = String(q.value || '').trim().toLowerCase();
+        const matches = [];
+        const seen = new Set();
+
+        for (const root of roots) {
+          if (q.by === 'css') {
+            for (const el of queryDeep(root, q.value)) {
+              if (!seen.has(el) && isVisible(el)) {
+                seen.add(el);
+                matches.push(el);
+              }
+            }
+            continue;
+          }
+
+          if (q.by === 'testid') {
+            for (const el of queryDeep(root, '[data-testid], [data-test-id], [data-test]')) {
+              if (seen.has(el) || !isVisible(el)) continue;
+              const tid = (el.getAttribute('data-testid') || el.getAttribute('data-test-id') || el.getAttribute('data-test') || '').toLowerCase();
+              if (tid === needle || tid.includes(needle)) {
+                seen.add(el);
+                matches.push(el);
+              }
+            }
+            continue;
+          }
+
+          const candidates = queryDeep(
+            root,
+            'a, button, input, textarea, select, label, [role], [tabindex], [contenteditable="true"]'
+          );
+          for (const el of candidates) {
+            if (seen.has(el) || !isVisible(el)) continue;
+            if (q.by === 'role') {
+              const parts = needle.split(':');
+              const wantedRole = parts[0].trim();
+              const wantedName = parts.slice(1).join(':').trim();
+              if (inferRole(el) !== wantedRole) continue;
+              if (wantedName) {
+                const txt = (el.getAttribute('aria-label') || el.innerText || el.textContent || el.value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                if (!txt.includes(wantedName)) continue;
+              }
+              seen.add(el);
+              matches.push(el);
+            } else if (q.by === 'placeholder') {
+              const ph = (el.getAttribute('placeholder') || '').toLowerCase();
+              if (ph === needle || ph.includes(needle)) {
+                seen.add(el);
+                matches.push(el);
+              }
+            } else if (q.by === 'label') {
+              const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+              if (aria === needle || aria.includes(needle)) {
+                seen.add(el);
+                matches.push(el);
+              } else if (el.tagName.toLowerCase() === 'label') {
+                const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                if (txt === needle || txt.includes(needle)) {
+                  const target = el.control || (el.htmlFor ? (el.ownerDocument || document).getElementById(el.htmlFor) : null) || el;
+                  if (target && !seen.has(target) && isVisible(target)) {
+                    seen.add(target);
+                    matches.push(target);
+                  }
+                }
+              }
+            } else if (q.by === 'text') {
+              const txt = (el.getAttribute('aria-label') || el.innerText || el.textContent || el.value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+              if (txt === needle || txt.includes(needle)) {
+                seen.add(el);
+                matches.push(el);
+              }
+            }
+          }
+        }
+
+        if (matches.length === 0) {
+          globalThis[storeSym] = null;
+          return { total: 0, index: -1, label: '' };
+        }
+
+        const idx = typeof q.nth === 'number'
+          ? (q.nth < 0 ? Math.max(0, matches.length + q.nth) : Math.min(matches.length - 1, q.nth))
+          : 0;
+        const chosen = matches[idx];
+        globalThis[storeSym] = chosen;
+        const label = (
+          chosen.getAttribute('aria-label') ||
+          chosen.getAttribute('placeholder') ||
+          chosen.innerText ||
+          chosen.textContent ||
+          chosen.tagName
+        ).replace(/\\s+/g, ' ').trim().slice(0, 60);
+        return { total: matches.length, index: idx, label };
+      })()`,
+      returnByValue: true,
+    },
+    sessionId
+  );
+
+  const info = evalRes.result?.value;
+  if (!info || info.total === 0) return null;
+
+  const objRes = await cdp.send<{ result?: { objectId?: string } }>(
+    'Runtime.evaluate',
+    { expression: `globalThis[Symbol.for('cbh.findMatch')] || null` },
+    sessionId
+  );
+  if (!objRes.result?.objectId) return null;
+
+  return {
+    objectId: objRes.result.objectId,
+    totalMatches: info.total,
+    matchedIndex: info.index,
+    label: info.label,
+  };
+}
+
+/** Extracts clean reader-mode text from `<main>`, `<article>`, or primary visible page content. */
+export async function extractReadableText(
+  cdp: CdpClient,
+  sessionId: string
+): Promise<{ url: string; title: string; text: string; wordCount: number }> {
+  const res = await cdp.send<{
+    result?: { value?: { url: string; title: string; text: string; wordCount: number } };
+  }>(
+    'Runtime.evaluate',
+    {
+      expression: `(() => {
+        const root =
+          document.querySelector('article') ||
+          document.querySelector('main, [role="main"]') ||
+          document.body;
+        if (!root) {
+          return { url: location.href, title: document.title, text: '', wordCount: 0 };
+        }
+        const clone = root.cloneNode(true);
+        const stripSel = 'script, style, noscript, svg, nav, footer, aside, [aria-hidden="true"], #' + ${JSON.stringify(CURSOR_HOST_ID)};
+        for (const bad of clone.querySelectorAll(stripSel)) {
+          bad.remove();
+        }
+        const raw = (clone.innerText || clone.textContent || '')
+          .split(/\\r?\\n/)
+          .map((l) => l.replace(/\\s+/g, ' ').trim())
+          .filter(Boolean)
+          .join('\\n');
+        const words = raw ? raw.split(/\\s+/).length : 0;
+        return { url: location.href, title: document.title, text: raw, wordCount: words };
+      })()`,
+      returnByValue: true,
+    },
+    sessionId
+  );
+
+  return (
+    res.result?.value ?? {
+      url: '',
+      title: '',
+      text: '',
+      wordCount: 0,
+    }
+  );
+}
+
+/** Computes a clean line-level semantic diff between two snapshot text blocks. */
+export function computeSnapshotDiff(previousText: string, currentText: string): SnapshotDiffResult {
+  const prevLines = previousText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const currLines = currentText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+
+  const prevSet = new Set(prevLines);
+  const currSet = new Set(currLines);
+
+  const removed = prevLines.filter((l) => !currSet.has(l));
+  const added = currLines.filter((l) => !prevSet.has(l));
+  const changed = added.length > 0 || removed.length > 0;
+
+  const diffLines: string[] = [
+    ...removed.map((l) => `- ${l}`),
+    ...added.map((l) => `+ ${l}`),
+  ];
+
+  return {
+    added,
+    removed,
+    changed,
+    summary: changed
+      ? `+${added.length} added, -${removed.length} removed`
+      : 'No changes detected between snapshots',
+    diffText: diffLines.length > 0 ? diffLines.join('\n') : '(identical)',
   };
 }
 

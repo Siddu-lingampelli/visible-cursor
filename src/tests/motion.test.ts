@@ -1,7 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runAgentTask } from '../agent/loop.js';
-import { findSearchCandidateInSnapshot, matchSnapshotElement } from '../browser/snapshot.js';
+import {
+  checkUrlSecurity,
+  decryptVaultData,
+  encryptVaultData,
+  isEncryptedEnvelope,
+  matchDestructiveAction,
+} from '../browser/security.js';
+import {
+  computeSnapshotDiff,
+  findSearchCandidateInSnapshot,
+  matchSnapshotElement,
+} from '../browser/snapshot.js';
 import { parseCli } from '../cli.js';
 import {
   computeFittsDurationMs,
@@ -147,4 +158,38 @@ test('runAgentTask executes multi-step observe -> act -> finish loop', async () 
   assert.equal(result.steps, 1);
   assert.equal(result.summary, 'Searched cats visibly.');
   assert.equal(recorded.some((r) => r.action === 'search' && r.args.query === 'cats'), true);
+});
+
+test('computeSnapshotDiff identifies added and removed snapshot lines', () => {
+  const prev = 'URL: https://a.com\n@e1 [button] "Save"\n@e2 [link] "Old"';
+  const next = 'URL: https://a.com\n@e1 [button] "Save"\n@e2 [link] "New"';
+  const diff = computeSnapshotDiff(prev, next);
+  assert.equal(diff.changed, true);
+  assert.deepEqual(diff.removed, ['@e2 [link] "Old"']);
+  assert.deepEqual(diff.added, ['@e2 [link] "New"']);
+});
+
+test('security policy validates domain allowlists, blocklists, and destructive actions', () => {
+  const policy = {
+    allowedDomains: ['*.example.com', '127.0.0.1'],
+    blockedDomains: ['evil.example.com'],
+    guardDestructive: true,
+  };
+  assert.equal(checkUrlSecurity('https://app.example.com/home', policy).allowed, true);
+  assert.equal(checkUrlSecurity('https://evil.example.com', policy).allowed, false);
+  assert.equal(checkUrlSecurity('https://other.org', policy).allowed, false);
+  assert.equal(checkUrlSecurity('about:blank', policy).allowed, true);
+
+  assert.ok(matchDestructiveAction('Delete Account', policy));
+  assert.ok(matchDestructiveAction('Pay Now', policy));
+  assert.equal(matchDestructiveAction('Search Products', policy), null);
+});
+
+test('encryptVaultData and decryptVaultData roundtrip AES-256-GCM envelopes', () => {
+  const payload = { token: 'secret-123', cookies: [{ name: 'sid', value: 'xyz' }] };
+  const env = encryptVaultData(payload, 'strong-passphrase');
+  assert.equal(isEncryptedEnvelope(env), true);
+  const restored = decryptVaultData<typeof payload>(env, 'strong-passphrase');
+  assert.deepEqual(restored, payload);
+  assert.throws(() => decryptVaultData(env, 'wrong-passphrase'));
 });

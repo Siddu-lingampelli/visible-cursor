@@ -294,12 +294,115 @@ const DEMO_HTML = `<!doctype html>
 </body>
 </html>`;
 
-/** Starts a local interactive HTML demo server (including nested iframe) for offline testing. */
+const ADVANCED_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>cursor-browser-human — Advanced Test Fixture</title>
+  <style>
+    body { font-family: sans-serif; background: #0f172a; color: #e2e8f0; padding: 24px; }
+    .row { display: flex; gap: 12px; align-items: center; margin: 10px 0; }
+    .overlay-wrap { position: relative; width: 280px; height: 64px; margin: 16px 0; }
+    #occluded-btn { position: absolute; inset: 0; width: 100%; height: 100%; }
+    #cookie-overlay {
+      position: absolute; inset: 0; background: rgba(239, 68, 68, 0.92);
+      color: #fff; display: flex; align-items: center; justify-content: space-between;
+      padding: 8px 12px; z-index: 10; border-radius: 8px;
+    }
+    @media (prefers-color-scheme: dark) {
+      #media-indicator { color: #38bdf8; }
+    }
+  </style>
+</head>
+<body>
+  <article>
+    <h1>Reader Mode Article Title</h1>
+    <p>This is clean reader-mode content about visible human browser automation in Chrome.</p>
+  </article>
+
+  <div id="adv-status">ready</div>
+
+  <div id="row-1" class="row"><span>Row 1</span><button type="button">Edit</button></div>
+  <div id="row-2" class="row"><span>Row 2</span><button type="button">Edit</button></div>
+
+  <fancy-widget id="shadow-host"></fancy-widget>
+
+  <div class="overlay-wrap">
+    <button id="occluded-btn" type="button">Covered Action</button>
+    <div id="cookie-overlay">
+      <span>Cookie Banner</span>
+      <button id="dismiss-cookie" type="button">Accept Cookies</button>
+    </div>
+  </div>
+
+  <div class="row">
+    <a id="dl-link" href="/download-sample" download="cbh-report.txt">Download Report</a>
+    <button id="delete-btn" type="button">Delete Account</button>
+    <button id="fetch-btn" type="button">Fetch Mock API</button>
+  </div>
+
+  <div id="media-indicator">theme-check</div>
+
+  <script>
+    const status = document.getElementById('adv-status');
+    document.querySelector('#row-1 button').addEventListener('click', () => { status.textContent = 'edited-row-1'; });
+    document.querySelector('#row-2 button').addEventListener('click', () => { status.textContent = 'edited-row-2'; });
+
+    class FancyWidget extends HTMLElement {
+      constructor() {
+        super();
+        const sr = this.attachShadow({ mode: 'open' });
+        sr.innerHTML = '<button id="shadow-btn" type="button" style="padding:8px 14px;">Shadow Click Me</button>';
+        sr.getElementById('shadow-btn').addEventListener('click', () => {
+          status.textContent = 'shadow-clicked';
+        });
+      }
+    }
+    customElements.define('fancy-widget', FancyWidget);
+
+    document.getElementById('dismiss-cookie').addEventListener('click', () => {
+      document.getElementById('cookie-overlay').remove();
+      status.textContent = 'cookie-dismissed';
+    });
+    document.getElementById('occluded-btn').addEventListener('click', () => {
+      status.textContent = 'occluded-btn-clicked';
+    });
+    document.getElementById('delete-btn').addEventListener('click', () => {
+      status.textContent = 'deleted-account';
+    });
+    document.getElementById('fetch-btn').addEventListener('click', async () => {
+      const r = await fetch('/api/hello');
+      const d = await r.json();
+      status.textContent = 'api:' + JSON.stringify(d);
+    });
+  </script>
+</body>
+</html>`;
+
+/** Starts a local interactive HTML demo server (including nested iframe & advanced fixtures) for offline testing. */
 export async function startDemoPageServer(): Promise<{ url: string; close: () => Promise<void> }> {
   const server = http.createServer((req, res) => {
+    if (req.url === '/download-sample') {
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="cbh-report.txt"',
+      });
+      res.end('cursor-browser-human downloaded report payload');
+      return;
+    }
+    if (req.url === '/api/hello') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ mocked: false, source: 'server' }));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     if (req.url === '/iframe') {
       res.end(IFRAME_HTML);
+      return;
+    }
+    if (req.url === '/advanced') {
+      res.end(ADVANCED_HTML);
       return;
     }
     res.end(DEMO_HTML);

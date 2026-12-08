@@ -35,6 +35,20 @@ const VALUE_FLAGS = new Set([
   'timeout',
   'filter',
   'attr',
+  'nth',
+  'within',
+  'proxy',
+  'proxy-bypass',
+  'allowed-domains',
+  'blocked-domains',
+  'confirm-actions',
+  'encrypt',
+  'vault-key',
+  'status',
+  'body',
+  'content-type',
+  'fps',
+  'scale',
 ]);
 
 export function parseCli(argv: string[]): ParsedCli {
@@ -99,10 +113,11 @@ Navigation & Inspection:
   eval <js>                     Evaluate read-only JS expression
 
 Visible Human Cursor Actions:
-  click <target>                Glide cursor along human curve & click (@eN, label, css:sel, or x,y)
+  click <target> [--force] [--confirm] Glide cursor along human curve & click
   dblclick <target>             Glide cursor & double-click
   rightclick <target>           Glide cursor & right-click
   hover <target>                Glide cursor & hover
+  find <role|text|label|placeholder|testid|css> <val> [click|hover|type|check|uncheck|text] [--nth N] [--within sel]
   drag <src> <dst>              Glide cursor, hold left button, drag to target & release
   move <x> <y>                  Glide cursor smoothly to viewport coordinate (x, y)
   type <target> <text>          Glide cursor, click input, and type human-paced
@@ -111,22 +126,33 @@ Visible Human Cursor Actions:
     [--by auto|value|label]
   check <target> | uncheck <target> Visibly toggle checkboxes/switches when needed
   upload <target> <files...>    Upload local file(s) without OS modal blocking
-  search <query>                Find search box (or open engine), click, type & submit
+  download <target> [savePath]  Visibly click download link and wait for saved file
+  search <query> [--url https://site] Find search box, click, type & submit
     [--engine google|duckduckgo|bing|youtube|current]
   scroll <up|down|left|right> [px] Smooth human wheel scroll
   press <key>                   Press key or shortcut (Enter, Tab, Control+a)
   wait <ms|target>              Wait ms, element, --text <str>, --url <glob>, or --idle
 
-State, Dialogs & Debugging:
+Documents, Environment & Recording:
+  read                          Extract clean reader-mode article/main text
+  pdf <filePath> [--landscape]  Export current page as PDF
+  clipboard <read|write> [text] Read or write browser clipboard
+  set viewport <w> <h> [--mobile] [--scale n]
+  set geo <lat> <lng> | set timezone <tz> | set media <dark|light> [--reduced-motion]
+  diff snapshot | diff url <u1> <u2> Compare accessibility snapshots
+  record start <out.mp4|.webm|dir> [--fps 12] | record stop
+
+State, Network, Security & Debugging:
   get <text|html|value|attr|url|title> [target] [--attr name]
   highlight <target>            Flash glowing cyan outline around target element
   dialog <status|accept|dismiss> [promptText]
   cookies <get|set|clear> [json]
   storage <local|session> <get|set|clear> [key] [value]
-  state <save|load> <file>      Save or restore cookies + localStorage
-  console [--clear]             Show captured console logs
-  errors [--clear]              Show captured uncaught page exceptions
-  network [--filter str]        Show captured network responses
+  state <save|load> <file> [--encrypt passphrase] Save/restore multi-origin state
+  auth save <name> <url> <user> <pass> | auth login <name> | auth list | auth delete <name>
+  confirm <id> | deny <id>      Approve or cancel a gated destructive action
+  console [--clear] | errors [--clear]
+  network [log|route|unroute|block|body] ...
 
 Automation & Integrations:
   run "<goal>"                  Autonomous AI agent loop driving Chrome with visible cursor
@@ -142,6 +168,11 @@ Global Options:
   --cdp <port>                  Attach to existing Chrome remote-debugging port
   --auto-connect                Auto-discover running Chrome with CDP enabled
   --no-auto-dialog              Keep JS alert/confirm/prompt dialogs open until 'dialog' command
+  --proxy <url>                 Launch Chrome behind HTTP/SOCKS proxy server
+  --allowed-domains <csv>       Restrict navigation to matching domains (supports *.domain)
+  --blocked-domains <csv>       Block navigation to matching domains
+  --guard-destructive           Require 'confirm <id>' before destructive clicks (Delete, Pay, etc.)
+  --confirm-actions <csv>       Custom destructive action keywords requiring confirmation
   --chrome-path <path>          Custom Chrome/Chromium executable path
   --profile <dir>               Custom Chrome user-data-dir path
   --width <px> --height <px>    Initial Chrome window dimensions (default: 1366x880)
@@ -157,6 +188,12 @@ function getDaemonOptions(flags: Record<string, string | boolean>): EnsureDaemon
     cdpPort: typeof flags.cdp === 'string' ? Number(flags.cdp) : undefined,
     autoConnect: Boolean(flags['auto-connect']),
     noAutoDialog: Boolean(flags['no-auto-dialog']),
+    proxy: typeof flags.proxy === 'string' ? flags.proxy : undefined,
+    proxyBypass: typeof flags['proxy-bypass'] === 'string' ? flags['proxy-bypass'] : undefined,
+    allowedDomains: typeof flags['allowed-domains'] === 'string' ? flags['allowed-domains'] : undefined,
+    blockedDomains: typeof flags['blocked-domains'] === 'string' ? flags['blocked-domains'] : undefined,
+    guardDestructive: Boolean(flags['guard-destructive']),
+    confirmActions: typeof flags['confirm-actions'] === 'string' ? flags['confirm-actions'] : undefined,
     width: typeof flags.width === 'string' ? Number(flags.width) : undefined,
     height: typeof flags.height === 'string' ? Number(flags.height) : undefined,
     speed: typeof flags.speed === 'string' ? Number(flags.speed) : undefined,
@@ -288,6 +325,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
         {
           target,
           button: typeof flags.button === 'string' ? flags.button : 'left',
+          force: Boolean(flags.force),
+          confirmed: Boolean(flags.confirm),
           speed,
         },
         daemonOpts
@@ -551,24 +590,269 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       const op = (positionals[0] ?? '').toLowerCase();
       const filePath = positionals[1];
       if ((op !== 'save' && op !== 'load') || !filePath) {
-        throw new Error('Usage: cursor-browser state <save|load> <file>');
+        throw new Error('Usage: cursor-browser state <save|load> <file> [--encrypt passphrase]');
       }
-      const res = await daemon.call(op === 'save' ? 'stateSave' : 'stateLoad', { filePath }, daemonOpts);
+      const passphrase =
+        typeof flags.encrypt === 'string'
+          ? flags.encrypt
+          : typeof flags['vault-key'] === 'string'
+            ? flags['vault-key']
+            : undefined;
+      const res = await daemon.call(
+        op === 'save' ? 'stateSave' : 'stateLoad',
+        { filePath, passphrase },
+        daemonOpts
+      );
       printOutput(res, asJson);
       break;
     }
-    case 'console':
-    case 'errors':
-    case 'network': {
+    case 'find': {
+      const by = (positionals[0] ?? '').toLowerCase();
+      const value = positionals[1];
+      const findAction = (positionals[2] ?? 'click').toLowerCase();
+      if (!by || !value) {
+        throw new Error('Usage: cursor-browser find <role|text|label|placeholder|testid|css> <value> [click|hover|type|check|uncheck|text] [--nth N] [--within sel]');
+      }
       const res = await daemon.call(
-        command,
+        'find',
         {
+          by,
+          value,
+          findAction,
+          nth: typeof flags.nth === 'string' ? Number(flags.nth) : undefined,
+          within: typeof flags.within === 'string' ? flags.within : undefined,
+          text: typeof flags.text === 'string' ? flags.text : positionals.slice(3).join(' ') || undefined,
           clear: Boolean(flags.clear),
-          filter: typeof flags.filter === 'string' ? flags.filter : undefined,
+          submit: Boolean(flags.submit),
+          force: Boolean(flags.force),
+          speed,
         },
         daemonOpts
       );
       printOutput(res, asJson);
+      break;
+    }
+    case 'download': {
+      const target = positionals[0];
+      const savePath = positionals[1];
+      if (!target) throw new Error('Usage: cursor-browser download <target> [savePath]');
+      const res = await daemon.call<{ filePath: string; totalBytes: number }>(
+        'download',
+        {
+          target,
+          savePath,
+          timeoutMs: typeof flags.timeout === 'string' ? Number(flags.timeout) : undefined,
+          speed,
+        },
+        daemonOpts
+      );
+      printOutput(res, asJson, `Downloaded to ${res.filePath} (${res.totalBytes} bytes)`);
+      break;
+    }
+    case 'pdf': {
+      const filePath = positionals[0] ?? `page-${Date.now()}.pdf`;
+      const res = await daemon.call<{ filePath: string; bytes: number }>(
+        'pdf',
+        { filePath, landscape: Boolean(flags.landscape) },
+        daemonOpts
+      );
+      printOutput(res, asJson, `Saved PDF to ${res.filePath} (${res.bytes} bytes)`);
+      break;
+    }
+    case 'read': {
+      const res = await daemon.call<{ url: string; title: string; text: string; wordCount: number }>(
+        'read',
+        {},
+        daemonOpts
+      );
+      printOutput(res, asJson, `${res.title} (${res.wordCount} words)\n\n${res.text}`);
+      break;
+    }
+    case 'clipboard': {
+      const op = (positionals[0] ?? 'read').toLowerCase();
+      const text = positionals.slice(1).join(' ');
+      const res = await daemon.call<{ text: string }>('clipboard', { op, text }, daemonOpts);
+      printOutput(res, asJson, res.text);
+      break;
+    }
+    case 'set': {
+      const setting = (positionals[0] ?? '').toLowerCase();
+      if (setting === 'viewport') {
+        const w = Number(positionals[1]);
+        const h = Number(positionals[2]);
+        if (!Number.isFinite(w) || !Number.isFinite(h)) {
+          throw new Error('Usage: cursor-browser set viewport <width> <height> [--mobile] [--scale n]');
+        }
+        const res = await daemon.call(
+          'setViewport',
+          {
+            width: w,
+            height: h,
+            mobile: Boolean(flags.mobile),
+            scale: typeof flags.scale === 'string' ? Number(flags.scale) : 1,
+          },
+          daemonOpts
+        );
+        printOutput(res, asJson);
+      } else if (setting === 'geo') {
+        const res = await daemon.call(
+          'setGeo',
+          { latitude: Number(positionals[1]), longitude: Number(positionals[2]) },
+          daemonOpts
+        );
+        printOutput(res, asJson);
+      } else if (setting === 'timezone') {
+        const res = await daemon.call('setTimezone', { timezoneId: positionals[1] }, daemonOpts);
+        printOutput(res, asJson);
+      } else if (setting === 'media') {
+        const res = await daemon.call(
+          'setMedia',
+          {
+            colorScheme: positionals[1] ?? 'dark',
+            reducedMotion: Boolean(flags['reduced-motion']),
+          },
+          daemonOpts
+        );
+        printOutput(res, asJson);
+      } else {
+        throw new Error('Usage: cursor-browser set <viewport|geo|timezone|media> ...');
+      }
+      break;
+    }
+    case 'diff': {
+      const mode = (positionals[0] ?? 'snapshot').toLowerCase();
+      if (mode === 'url') {
+        const u1 = positionals[1];
+        const u2 = positionals[2];
+        if (!u1 || !u2) throw new Error('Usage: cursor-browser diff url <url1> <url2>');
+        const res = await daemon.call<{ summary: string; diffText: string }>(
+          'diffUrl',
+          { url1: u1, url2: u2 },
+          daemonOpts
+        );
+        printOutput(res, asJson, `${res.summary}\n${res.diffText}`);
+      } else {
+        const res = await daemon.call<{ summary: string; diffText: string }>(
+          'diffSnapshot',
+          {},
+          daemonOpts
+        );
+        printOutput(res, asJson, `${res.summary}\n${res.diffText}`);
+      }
+      break;
+    }
+    case 'record': {
+      const sub = (positionals[0] ?? '').toLowerCase();
+      if (sub === 'start') {
+        const outputPath = positionals[1] ?? `recording-${Date.now()}.mp4`;
+        const res = await daemon.call(
+          'recordStart',
+          { outputPath, fps: typeof flags.fps === 'string' ? Number(flags.fps) : 12 },
+          daemonOpts
+        );
+        printOutput(res, asJson);
+      } else if (sub === 'stop') {
+        const res = await daemon.call('recordStop', {}, daemonOpts);
+        printOutput(res, asJson);
+      } else {
+        throw new Error('Usage: cursor-browser record <start <outPath>|stop>');
+      }
+      break;
+    }
+    case 'confirm': {
+      const id = positionals[0];
+      if (!id) throw new Error('Usage: cursor-browser confirm <id>');
+      const res = await daemon.call('confirm', { id }, daemonOpts);
+      printOutput(res, asJson);
+      break;
+    }
+    case 'deny': {
+      const id = positionals[0];
+      if (!id) throw new Error('Usage: cursor-browser deny <id>');
+      const res = await daemon.call('deny', { id }, daemonOpts);
+      printOutput(res, asJson);
+      break;
+    }
+    case 'auth': {
+      const sub = (positionals[0] ?? 'list').toLowerCase();
+      const passphrase =
+        typeof flags['vault-key'] === 'string'
+          ? flags['vault-key']
+          : typeof flags.encrypt === 'string'
+            ? flags.encrypt
+            : undefined;
+      if (sub === 'save') {
+        const [, name, url, username, password] = positionals;
+        if (!name || !url || !username || !password) {
+          throw new Error('Usage: cursor-browser auth save <name> <url> <username> <password> --vault-key <key>');
+        }
+        const res = await daemon.call('authSave', { name, url, username, password, passphrase }, daemonOpts);
+        printOutput(res, asJson);
+      } else if (sub === 'login') {
+        const name = positionals[1];
+        if (!name) throw new Error('Usage: cursor-browser auth login <name> --vault-key <key>');
+        const res = await daemon.call('authLogin', { name, passphrase, speed }, daemonOpts);
+        printOutput(res, asJson);
+      } else if (sub === 'delete') {
+        const res = await daemon.call('authDelete', { name: positionals[1] }, daemonOpts);
+        printOutput(res, asJson);
+      } else {
+        const res = await daemon.call('authList', {}, daemonOpts);
+        printOutput(res, asJson);
+      }
+      break;
+    }
+    case 'console':
+    case 'errors': {
+      const res = await daemon.call(
+        command,
+        {
+          clear: Boolean(flags.clear),
+        },
+        daemonOpts
+      );
+      printOutput(res, asJson);
+      break;
+    }
+    case 'network': {
+      const sub = (positionals[0] ?? 'log').toLowerCase();
+      if (sub === 'route') {
+        const urlPattern = positionals[1] ?? '*';
+        const res = await daemon.call(
+          'networkRoute',
+          {
+            urlPattern,
+            abort: Boolean(flags.abort),
+            status: typeof flags.status === 'string' ? Number(flags.status) : undefined,
+            body: typeof flags.body === 'string' ? flags.body : undefined,
+            contentType: typeof flags['content-type'] === 'string' ? flags['content-type'] : undefined,
+          },
+          daemonOpts
+        );
+        printOutput(res, asJson);
+      } else if (sub === 'unroute') {
+        const res = await daemon.call('networkUnroute', { urlPattern: positionals[1] }, daemonOpts);
+        printOutput(res, asJson);
+      } else if (sub === 'block') {
+        const patterns = positionals.slice(1);
+        const res = await daemon.call('networkBlock', { patterns }, daemonOpts);
+        printOutput(res, asJson);
+      } else if (sub === 'body') {
+        const requestId = positionals[1];
+        if (!requestId) throw new Error('Usage: cursor-browser network body <requestId>');
+        const res = await daemon.call('networkBody', { requestId }, daemonOpts);
+        printOutput(res, asJson);
+      } else {
+        const res = await daemon.call(
+          'network',
+          {
+            clear: Boolean(flags.clear),
+            filter: typeof flags.filter === 'string' ? flags.filter : undefined,
+          },
+          daemonOpts
+        );
+        printOutput(res, asJson);
+      }
       break;
     }
     case 'wait': {

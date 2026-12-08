@@ -262,6 +262,16 @@ test('MCP stdio server responds to initialize and tools/list with full browser_*
       'browser_open',
       'browser_snapshot',
       'browser_click',
+      'browser_find',
+      'browser_read',
+      'browser_download',
+      'browser_pdf',
+      'browser_clipboard',
+      'browser_set_env',
+      'browser_network_route',
+      'browser_diff',
+      'browser_record',
+      'browser_confirm',
       'browser_drag',
       'browser_select',
       'browser_check',
@@ -280,5 +290,141 @@ test('MCP stdio server responds to initialize and tools/list with full browser_*
     }
   } finally {
     proc.kill();
+  }
+});
+
+test('live Chrome verifies Shadow DOM, occlusion hit-test, semantic nth/within find, downloads, PDF, reader, clipboard, network mock, emulation, diff, recording, and security guardrails', async () => {
+  const demo = await startDemoPageServer();
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cbh-adv-'));
+  const prevHome = process.env.CURSOR_BROWSER_HOME;
+  process.env.CURSOR_BROWSER_HOME = tempRoot;
+
+  const controller = new HumanBrowserController();
+  try {
+    await controller.start({
+      session: 'e2e-advanced',
+      userDataDir: path.join(tempRoot, 'profile'),
+      speed: 3.0,
+      width: 1200,
+      height: 820,
+      securityPolicy: {
+        allowedDomains: ['127.0.0.1'],
+        guardDestructive: true,
+      },
+    });
+
+    // Domain guardrail blocks unauthorized external domain
+    await assert.rejects(() => controller.open('https://example.org'), /allowedDomains/);
+
+    const advUrl = `${demo.url}advanced`;
+    await controller.open(advUrl);
+    await controller.snapshot();
+
+    // 1. Reader mode text extraction
+    const reader = await controller.read();
+    assert.ok(reader.text.includes('Reader Mode Article Title'));
+    assert.ok(reader.wordCount >= 10);
+
+    // 2. Shadow DOM piercing (both via snapshot/click and CSS fallback)
+    await controller.click('Shadow Click Me', { speed: 3.0 });
+    assert.equal(await controller.getInfo('text', 'css:#adv-status'), 'shadow-clicked');
+
+    // 3. Semantic find with nth and parent container scope (`within`)
+    const find2 = await controller.find({ by: 'role', value: 'button:Edit', nth: 1 }, 'click', { speed: 3.0 });
+    assert.equal(find2.totalMatches, 2);
+    assert.equal(find2.matchedIndex, 1);
+    assert.equal(await controller.getInfo('text', 'css:#adv-status'), 'edited-row-2');
+
+    await controller.find({ by: 'role', value: 'button:Edit', within: '#row-1' }, 'click', { speed: 3.0 });
+    assert.equal(await controller.getInfo('text', 'css:#adv-status'), 'edited-row-1');
+
+    // 4. Click occlusion detection: #occluded-btn is covered by #cookie-overlay (or one of its child elements)
+    await assert.rejects(
+      () => controller.click('css:#occluded-btn', { speed: 3.0 }),
+      /occluded by <.*(cookie-overlay|dismiss-cookie|Cookie Banner|Accept Cookies)/
+    );
+    await controller.click('Accept Cookies', { speed: 3.0 });
+    assert.equal(await controller.getInfo('text', 'css:#adv-status'), 'cookie-dismissed');
+    await controller.click('css:#occluded-btn', { speed: 3.0 });
+    assert.equal(await controller.getInfo('text', 'css:#adv-status'), 'occluded-btn-clicked');
+
+    // 5. Destructive action gating + confirmPendingAction
+    await assert.rejects(
+      () => controller.click('Delete Account', { speed: 3.0 }),
+      /Confirmation required \(conf-1\)/
+    );
+    await controller.confirmPendingAction('conf-1');
+    assert.equal(await controller.getInfo('text', 'css:#adv-status'), 'deleted-account');
+
+    // 6. Snapshot diff detects DOM change after clicking
+    const diff = await controller.diffSnapshot();
+    assert.equal(diff.changed, true);
+
+    // 7. Network interception / stubbing via Fetch.enable
+    await controller.routeNetwork({
+      urlPattern: '**/api/hello',
+      status: 200,
+      body: JSON.stringify({ mocked: true, via: 'cbh' }),
+    });
+    await controller.click('Fetch Mock API', { speed: 3.0 });
+    await controller.waitFor({ text: 'api:{"mocked":true,"via":"cbh"}', timeoutMs: 3000 });
+    await controller.unrouteNetwork();
+
+    // 8. File download tracking
+    const dlPath = path.join(tempRoot, 'downloaded-report.txt');
+    const dl = await controller.download('Download Report', dlPath, { speed: 3.0 });
+    assert.equal(dl.state, 'completed');
+    assert.equal(fs.readFileSync(dl.filePath, 'utf8'), 'cursor-browser-human downloaded report payload');
+
+    // 9. PDF export & Clipboard
+    const pdfPath = path.join(tempRoot, 'page.pdf');
+    const pdfRes = await controller.pdf(pdfPath);
+    assert.ok(pdfRes.bytes > 1000);
+    assert.equal(fs.readFileSync(pdfPath).subarray(0, 5).toString('utf8'), '%PDF-');
+
+    await controller.clipboard('write', 'cbh-clipboard-ok');
+    const clip = await controller.clipboard('read');
+    assert.equal(clip.text, 'cbh-clipboard-ok');
+
+    // 10. Environment emulation (mobile viewport + dark mode + timezone + geo)
+    await controller.setViewport(390, 844, 2, true);
+    await controller.setMedia('dark', true);
+    await controller.setTimezone('Asia/Tokyo');
+    await controller.setGeo(35.6762, 139.6503);
+    assert.equal(await controller.evalExpression('window.innerWidth'), 390);
+    assert.equal(
+      await controller.evalExpression(`window.matchMedia('(prefers-color-scheme: dark)').matches`),
+      true
+    );
+
+    // 11. Screencast recording + encrypted state + vault entry
+    const recDir = path.join(tempRoot, 'rec-frames');
+    await controller.recordStart(recDir, 10);
+    await controller.moveCursorTo(180, 220, { speed: 3.0 });
+    const rec = await controller.recordStop();
+    assert.ok(rec.frameCount >= 1);
+    assert.ok(fs.existsSync(path.join(rec.framesDir, 'manifest.json')));
+
+    const encStatePath = path.join(tempRoot, 'enc-state.json');
+    await controller.storage('local', 'set', 'vault_k', 'v99');
+    const savedState = await controller.saveState(encStatePath, 'vault-pass');
+    assert.equal(savedState.encrypted, true);
+    await controller.storage('local', 'clear');
+    const loadedState = await controller.loadState(encStatePath, 'vault-pass');
+    assert.equal(loadedState.originRestored, true);
+    assert.equal(await controller.storage('local', 'get', 'vault_k'), 'v99');
+
+    controller.authSave('demo-login', advUrl, 'alice', 's3cr3t', 'vault-pass');
+    assert.ok(controller.authList().includes('demo-login'));
+    assert.equal(controller.authDelete('demo-login'), true);
+  } finally {
+    await controller.close();
+    await demo.close();
+    if (prevHome === undefined) {
+      delete process.env.CURSOR_BROWSER_HOME;
+    } else {
+      process.env.CURSOR_BROWSER_HOME = prevHome;
+    }
+    fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
   }
 });
