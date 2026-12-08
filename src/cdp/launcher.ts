@@ -188,7 +188,6 @@ export async function launchHeadedChrome(options: LaunchChromeOptions): Promise<
     '--no-default-browser-check',
     '--disable-backgrounding-occluded-windows',
     '--disable-renderer-backgrounding',
-    '--disable-blink-features=AutomationControlled',
     ...(options.proxy ? [`--proxy-server=${options.proxy}`] : []),
     ...(options.proxyBypass ? [`--proxy-bypass-list=${options.proxyBypass}`] : []),
     ...(options.extraArgs ?? []),
