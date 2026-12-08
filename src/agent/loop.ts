@@ -85,7 +85,7 @@ export function resolveProviderConfig(options: Partial<AgentRunOptions> = {}): P
       provider: 'gemini',
       apiKey,
       baseUrl: (options.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta/openai').replace(/\/+$/, ''),
-      model: explicitModel ?? 'gemini-2.5-flash',
+      model: explicitModel ?? 'gemini-3.5-flash-lite',
     };
   }
 
@@ -308,11 +308,33 @@ Rules:
 - Use browser_scroll when the element you expect might be further down the page.
 - Observe the updated snapshot after every step and stop by calling finish_task as soon as the goal is achieved.`;
 
+async function fetchLlmWithRetry(
+  url: string,
+  init: RequestInit,
+  maxAttempts = 3
+): Promise<Response> {
+  let lastRes: Response | null = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const res = await fetch(url, {
+      ...init,
+      signal: AbortSignal.timeout(45_000),
+    });
+    if (res.ok || (res.status !== 429 && res.status !== 502 && res.status !== 503 && res.status !== 504)) {
+      return res;
+    }
+    lastRes = res;
+    if (attempt < maxAttempts) {
+      await new Promise((r) => setTimeout(r, 900 * attempt + Math.round(Math.random() * 400)));
+    }
+  }
+  return lastRes!;
+}
+
 async function callOpenAiCompatible(
   cfg: ProviderConfig,
   messages: Array<Record<string, unknown>>
 ): Promise<AgentTurnDecision> {
-  const res = await fetch(`${cfg.baseUrl}/chat/completions`, {
+  const res = await fetchLlmWithRetry(`${cfg.baseUrl}/chat/completions`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -357,7 +379,7 @@ async function callAnthropic(
   cfg: ProviderConfig,
   messages: Array<{ role: 'user' | 'assistant'; content: unknown }>
 ): Promise<AgentTurnDecision> {
-  const res = await fetch(`${cfg.baseUrl}/v1/messages`, {
+  const res = await fetchLlmWithRetry(`${cfg.baseUrl}/v1/messages`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -438,11 +460,21 @@ export async function runAgentTask(
     }
 
     const observationText = `Goal: ${options.goal}\nStep ${step}/${maxSteps}\nCurrent browser state:\n${snap.text}`;
+    const compactLabel = `[Earlier step ${step} state: ${snap.url} (${snap.title})]`;
 
     let decision: AgentTurnDecision;
     if (customDecider) {
       decision = await customDecider([observationText]);
     } else if (providerCfg!.provider === 'anthropic') {
+      // Compact older user snapshot turns to keep multi-step reasoning fast and focused
+      for (const msg of anthropicHistory) {
+        if (msg.role === 'user' && Array.isArray(msg.content)) {
+          const first = msg.content[0] as { type?: string; text?: string } | undefined;
+          if (first?.type === 'text' && first.text?.startsWith('Goal:')) {
+            msg.content = [{ type: 'text', text: first.text.split('\n')[1] + ' (snapshot compacted)' }];
+          }
+        }
+      }
       const content: Array<Record<string, unknown>> = [{ type: 'text', text: observationText }];
       if (screenshotBase64) {
         content.push({
@@ -459,14 +491,23 @@ export async function runAgentTask(
       }
       anthropicHistory.push({ role: 'assistant', content: assistantBlocks });
     } else {
+      for (const msg of openAiHistory) {
+        if (msg.role === 'user' && msg._compactLabel) {
+          msg.content = msg._compactLabel;
+          delete msg._compactLabel;
+        }
+      }
       const userContent: unknown = screenshotBase64
         ? [
             { type: 'text', text: observationText },
             { type: 'image_url', image_url: { url: `data:image/png;base64,${screenshotBase64}` } },
           ]
         : observationText;
-      openAiHistory.push({ role: 'user', content: userContent });
-      decision = await callOpenAiCompatible(providerCfg!, openAiHistory);
+      openAiHistory.push({ role: 'user', content: userContent, _compactLabel: compactLabel });
+      decision = await callOpenAiCompatible(
+        providerCfg!,
+        openAiHistory.map(({ _compactLabel: _c, ...rest }) => rest)
+      );
       openAiHistory.push({
         role: 'assistant',
         content: decision.text ?? null,
