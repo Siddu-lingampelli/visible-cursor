@@ -49,6 +49,7 @@ const VALUE_FLAGS = new Set([
   'content-type',
   'fps',
   'scale',
+  'target',
 ]);
 
 export function parseCli(argv: string[]): ParsedCli {
@@ -485,7 +486,12 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       const amount = positionals[1] ? Number(positionals[1]) : 520;
       const res = await daemon.call<{ direction: string; amount: number }>(
         'scroll',
-        { direction: dir, amount, speed },
+        {
+          direction: dir,
+          amount,
+          target: typeof flags.target === 'string' ? flags.target : undefined,
+          speed,
+        },
         daemonOpts
       );
       printOutput(res, asJson, `Scrolled ${res.direction} by ${res.amount}px`);

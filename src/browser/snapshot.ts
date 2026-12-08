@@ -681,7 +681,7 @@ export async function findSemanticElementObject(
   };
 }
 
-/** Extracts clean reader-mode text from `<main>`, `<article>`, or primary visible page content. */
+/** Extracts clean reader-mode text from `<article>`, visible `[role="main"]` panels, or `document.body`. */
 export async function extractReadableText(
   cdp: CdpClient,
   sessionId: string
@@ -692,25 +692,49 @@ export async function extractReadableText(
     'Runtime.evaluate',
     {
       expression: `(() => {
-        const root =
-          document.querySelector('article') ||
-          document.querySelector('main, [role="main"]') ||
-          document.body;
-        if (!root) {
+        const isVisible = (el) => {
+          const s = getComputedStyle(el);
+          if (s.display === 'none' || s.visibility === 'hidden') return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 20 && r.height > 20;
+        };
+
+        const article = document.querySelector('article');
+        let roots = [];
+        if (article && isVisible(article)) {
+          roots = [article];
+        } else {
+          const mains = Array.from(document.querySelectorAll('main, [role="main"]')).filter(isVisible);
+          // On split-pane apps (like Google Maps), put the newly opened detail pane (further right) first
+          if (mains.length > 1) {
+            mains.sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left);
+          }
+          roots = mains.length > 0 ? mains : (document.body ? [document.body] : []);
+        }
+
+        if (roots.length === 0) {
           return { url: location.href, title: document.title, text: '', wordCount: 0 };
         }
-        const clone = root.cloneNode(true);
-        const stripSel = 'script, style, noscript, svg, nav, footer, aside, [aria-hidden="true"], #' + ${JSON.stringify(CURSOR_HOST_ID)};
-        for (const bad of clone.querySelectorAll(stripSel)) {
-          bad.remove();
+
+        const blocks = [];
+        const seenLines = new Set();
+        for (const root of roots) {
+          // Use live innerText (never detached cloneNode) so layout line-breaks & hidden-element filtering work properly
+          const raw = (root.innerText || '').split(/\\r?\\n/);
+          for (const line of raw) {
+            const clean = line.replace(/\\s+/g, ' ').trim();
+            if (!clean) continue;
+            if (clean.length <= 2 && /^[^0-9A-Za-z]$/.test(clean)) continue;
+            if (!seenLines.has(clean)) {
+              seenLines.add(clean);
+              blocks.push(clean);
+            }
+          }
         }
-        const raw = (clone.innerText || clone.textContent || '')
-          .split(/\\r?\\n/)
-          .map((l) => l.replace(/\\s+/g, ' ').trim())
-          .filter(Boolean)
-          .join('\\n');
-        const words = raw ? raw.split(/\\s+/).length : 0;
-        return { url: location.href, title: document.title, text: raw, wordCount: words };
+
+        const text = blocks.join('\\n').slice(0, 14000);
+        const words = text ? text.split(/\\s+/).length : 0;
+        return { url: location.href, title: document.title, text, wordCount: words };
       })()`,
       returnByValue: true,
     },

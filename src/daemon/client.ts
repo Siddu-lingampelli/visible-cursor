@@ -33,14 +33,39 @@ function readMetadata(session: string): SessionMetadata | null {
   }
 }
 
-async function checkHealth(port: number): Promise<boolean> {
+async function checkHealth(port: number, retries = 2): Promise<boolean> {
+  for (let i = 0; i <= retries; i++) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/health`, {
+        signal: AbortSignal.timeout(1500),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as DaemonResponse<{ connected?: boolean }>;
+        if (json.ok && json.data?.connected) return true;
+      }
+    } catch {
+      // retry briefly in case daemon/Chrome is busy rendering
+    }
+    if (i < retries) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+  return false;
+}
+
+function killPidBestEffort(pid: number | null | undefined): void {
+  if (!pid || pid <= 0) return;
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/health`);
-    if (!res.ok) return false;
-    const json = (await res.json()) as DaemonResponse<{ connected?: boolean }>;
-    return Boolean(json.ok && json.data?.connected);
+    if (process.platform === 'win32') {
+      spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+    } else {
+      process.kill(pid, 'SIGKILL');
+    }
   } catch {
-    return false;
+    // ignore
   }
 }
 
@@ -57,8 +82,17 @@ export class DaemonClient {
 
   async ensureStarted(options: EnsureDaemonOptions = {}): Promise<SessionMetadata> {
     const existing = readMetadata(this.session);
-    if (existing && (await checkHealth(existing.daemonPort))) {
+    if (existing && (await checkHealth(existing.daemonPort, 2))) {
       return existing;
+    }
+
+    // If an old owned Chrome/daemon died or hung holding the userDataDir lock, clean it up before relaunching
+    if (existing) {
+      if (existing.ownedBrowser && existing.chromePid) {
+        killPidBestEffort(existing.chromePid);
+      }
+      killPidBestEffort(existing.daemonPid);
+      await new Promise((r) => setTimeout(r, 250));
     }
 
     // Remove stale session descriptor if daemon/Chrome died

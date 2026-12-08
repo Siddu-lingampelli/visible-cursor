@@ -134,7 +134,10 @@ async function dispatchAction(
       return await controller.scroll(
         (args.direction as 'up' | 'down' | 'left' | 'right') ?? 'down',
         typeof args.amount === 'number' ? args.amount : 520,
-        { speed }
+        {
+          speed,
+          target: args.target ? String(args.target) : undefined,
+        }
       );
     case 'press':
       return await controller.press(String(args.key ?? 'Enter'), speed);

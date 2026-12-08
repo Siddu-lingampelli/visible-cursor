@@ -182,12 +182,14 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'browser_scroll',
-    description: 'Smoothly scroll the page up or down like a human.',
+    description:
+      'Smoothly scroll the page or an inner scrollable list/panel (automatically detects scrollable feeds on Google Maps / SPAs, or pass optional target selector).',
     parameters: {
       type: 'object',
       properties: {
         direction: { type: 'string', enum: ['up', 'down'] },
         amount: { type: 'number' },
+        target: { type: 'string', description: 'Optional container selector or @eN ref to scroll inside' },
       },
       required: ['direction'],
     },
@@ -347,12 +349,11 @@ const SYSTEM_PROMPT = `You are controlling a visible Chrome/Chromium browser wit
 Every click, type, search, and scroll moves the visible cursor and interacts like a real person on screen.
 
 Rules:
-- NEVER invent, guess, or navigate directly to made-up sub-URLs (such as "https://amazon.in/mech" or "https://site.com/search/..."). Always interact with the real page using the visible cursor!
-- To open a site and search inside its search bar (like Amazon, YouTube, Wikipedia), call browser_search with both "url" (base homepage like "https://www.amazon.in") and "query" (plain search keywords like "mechanical keyboard"). Do NOT pass a URL into "query".
-- Snapshot elements (@e1, @e2, ...) are ordered from top to bottom of the page (search bar first, main content results next, footer last).
-- Prefer clicking using the exact @eN ref from the latest snapshot. When asked for the 2nd or 3rd product/result, carefully count the distinct product/result links (skipping ads/nav buttons) and click the matching @eN ref.
-- Use browser_scroll when the desired link or section is further down the page, then inspect the updated snapshot.
-- Stop by calling finish_task as soon as the goal is achieved.`;
+- NEVER invent, guess, or navigate directly to made-up sub-URLs (such as "https://amazon.in/mech"). Always interact with the real page using the visible cursor!
+- To open a site and search inside its search bar (like Amazon, Google Maps, YouTube, Wikipedia), call browser_search with both "url" (e.g. "https://www.google.com/maps" or "https://www.amazon.in") and plain keywords in "query". Do NOT pass a URL into "query".
+- Snapshot elements (@e1, @e2, ...) show clickable/input controls only. Whenever you open an item/place/article and need non-clickable details (such as phone numbers, ratings, addresses, hours, or prices), call browser_read right away — do NOT click unrelated UI buttons like "Collapse side panel".
+- For list+detail apps (like Google Maps), browser_scroll automatically scrolls the active results feed so you can inspect more items (or pass target: "css:[role='feed']").
+- When asked to collect N items (e.g. top 10 clinics with contact info), open each item (or scroll the list), call browser_read to gather its details, keep track of what you collected, and only call finish_task once you have gathered all requested items or reached the end of results.`;
 
 async function fetchLlmWithRetry(
   url: string,
@@ -476,7 +477,7 @@ export async function runAgentTask(
   customTransport?: AgentTransport,
   customDecider?: (messages: unknown[]) => Promise<AgentTurnDecision>
 ): Promise<{ summary: string; steps: number; finalUrl: string }> {
-  const maxSteps = options.maxSteps ?? 18;
+  const maxSteps = options.maxSteps ?? 35;
   const daemon = customTransport
     ? null
     : new DaemonClient(options.session ?? 'default');
@@ -679,6 +680,7 @@ export async function runAgentTask(
             const res = await transport.callAction<{ direction: string; amount: number }>('scroll', {
               direction: tc.args.direction ?? 'down',
               amount: tc.args.amount ?? 520,
+              ...(tc.args.target ? { target: tc.args.target } : {}),
               ...speedArg,
             });
             resultText = `Scrolled ${res.direction} by ${res.amount}px`;

@@ -1387,20 +1387,45 @@ export class HumanBrowserController {
       let aim = pickHumanTargetPoint(visibleMetrics.rect, prng);
 
       if (!options.force) {
-        let occlusion = await this.checkPointOcclusion(target.sessionId, resolved, aim);
-        if (occlusion.occluded && visibleMetrics.rect.y < 180) {
+        const r = visibleMetrics.rect;
+        const candidatePoints: Point[] = [
+          aim,
+          { x: Math.round((r.x + r.width * 0.22) * 10) / 10, y: Math.round((r.y + r.height * 0.35) * 10) / 10 },
+          { x: Math.round((r.x + r.width * 0.5) * 10) / 10, y: Math.round((r.y + r.height * 0.22) * 10) / 10 },
+          { x: Math.round((r.x + r.width * 0.78) * 10) / 10, y: Math.round((r.y + r.height * 0.35) * 10) / 10 },
+        ];
+
+        let clearAim: Point | null = null;
+        let lastBlocker = '';
+        for (const candidate of candidatePoints) {
+          const occ = await this.checkPointOcclusion(target.sessionId, resolved, candidate);
+          if (!occ.occluded) {
+            clearAim = candidate;
+            break;
+          }
+          lastBlocker = occ.blockerDesc ?? lastBlocker;
+        }
+
+        if (!clearAim && visibleMetrics.rect.y < 180) {
           // Try scrolling away from sticky top header once
           await this.dispatchWheelBurst(target.sessionId, -180, 0, speed);
           await sleep(80);
           visibleMetrics = await this.measureObject(resolved.sessionId, resolved.objectId, target.sessionId);
           aim = pickHumanTargetPoint(visibleMetrics.rect, prng);
-          occlusion = await this.checkPointOcclusion(target.sessionId, resolved, aim);
+          const occ = await this.checkPointOcclusion(target.sessionId, resolved, aim);
+          if (!occ.occluded) {
+            clearAim = aim;
+          } else {
+            lastBlocker = occ.blockerDesc ?? lastBlocker;
+          }
         }
-        if (occlusion.occluded) {
+
+        if (!clearAim) {
           throw new Error(
-            `Click blocked at (${aim.x}, ${aim.y}): target ${JSON.stringify(labelText)} is occluded by ${occlusion.blockerDesc}. Dismiss or scroll past the covering element (or pass --force).`
+            `Click blocked at (${aim.x}, ${aim.y}): target ${JSON.stringify(labelText)} is occluded by ${lastBlocker}. Dismiss or scroll past the covering element (or pass --force).`
           );
         }
+        aim = clearAim;
       }
 
       point = await this.moveCursorTo(aim.x, aim.y, {
@@ -1454,7 +1479,7 @@ export class HumanBrowserController {
       }
     }
 
-    await sleep(220);
+    await sleep(320);
     await this.refreshTargets();
     for (const [tid, rec] of this.targets.entries()) {
       if (!knownTargetIds.has(tid)) {
@@ -1958,24 +1983,79 @@ export class HumanBrowserController {
     return { query, url: meta.url, title: meta.title };
   }
 
-  /** Smoothly scrolls the active page using human mouse wheel bursts. */
+  /** Smoothly scrolls the active page (or a target/inner scrollable panel like Google Maps' feed) using human mouse wheel bursts. */
   async scroll(
     direction: 'up' | 'down' | 'left' | 'right',
     amount = 520,
-    options: { speed?: number } = {}
+    options: { speed?: number; target?: string } = {}
   ): Promise<{ direction: string; amount: number }> {
     const target = this.ensureActiveTarget();
     await this.ensureSessionReady(target.sessionId);
     const speed = options.speed ?? this.defaultSpeed;
     const viewport = await this.getViewportSize(target.sessionId);
+    const cdp = this.requireCdp();
 
-    if (
-      this.cursor.x < 40 ||
-      this.cursor.x > viewport.width - 40 ||
-      this.cursor.y < 40 ||
-      this.cursor.y > viewport.height - 40
-    ) {
-      await this.moveCursorTo(viewport.width * 0.52, viewport.height * 0.5, { speed });
+    if (options.target) {
+      const resolved = await this.resolveTargetElement(target.sessionId, options.target);
+      const r = resolved.metrics.rect;
+      const cx = Math.max(20, Math.min(viewport.width - 20, r.x + r.width * 0.5));
+      const cy = Math.max(20, Math.min(viewport.height - 20, r.y + r.height * 0.5));
+      await this.moveCursorTo(cx, cy, { speed, label: 'Scrolling panel...' });
+    } else {
+      // If root document doesn't scroll (common in SPAs like Google Maps, Slack, Gmail),
+      // automatically move the cursor into the largest visible vertical scrollable panel.
+      const containerRes = await cdp.send<{
+        result?: { value?: { rootScrolls: boolean; targetPt?: Point } };
+      }>(
+        'Runtime.evaluate',
+        {
+          expression: `(() => {
+            const docEl = document.documentElement;
+            const body = document.body;
+            const rootScrolls =
+              (docEl && docEl.scrollHeight > window.innerHeight + 24) ||
+              (body && body.scrollHeight > window.innerHeight + 24 && getComputedStyle(body).overflowY !== 'hidden');
+            if (rootScrolls) return { rootScrolls: true };
+
+            let best = null;
+            let bestScore = 0;
+            for (const el of document.querySelectorAll('[role="feed"], [role="main"], div, section, ul')) {
+              const s = getComputedStyle(el);
+              if (s.display === 'none' || s.visibility === 'hidden') continue;
+              if (s.overflowY !== 'auto' && s.overflowY !== 'scroll') continue;
+              if (el.scrollHeight <= el.clientHeight + 24) continue;
+              const r = el.getBoundingClientRect();
+              if (r.width < 180 || r.height < 180) continue;
+              if (r.right <= 0 || r.left >= window.innerWidth || r.bottom <= 0 || r.top >= window.innerHeight) continue;
+              const score = Math.min(r.width * r.height, 900000) + (el.getAttribute('role') === 'feed' ? 500000 : 0);
+              if (score > bestScore) {
+                bestScore = score;
+                best = {
+                  x: Math.round(Math.max(20, Math.min(window.innerWidth - 20, r.left + r.width * 0.5))),
+                  y: Math.round(Math.max(20, Math.min(window.innerHeight - 20, r.top + r.height * 0.5))),
+                };
+              }
+            }
+            return { rootScrolls: false, targetPt: best || undefined };
+          })()`,
+          returnByValue: true,
+        },
+        target.sessionId
+      );
+
+      const info = containerRes.result?.value;
+      if (info && !info.rootScrolls && info.targetPt) {
+        if (Math.hypot(info.targetPt.x - this.cursor.x, info.targetPt.y - this.cursor.y) > 30) {
+          await this.moveCursorTo(info.targetPt.x, info.targetPt.y, { speed, label: 'Scrolling list...' });
+        }
+      } else if (
+        this.cursor.x < 40 ||
+        this.cursor.x > viewport.width - 40 ||
+        this.cursor.y < 40 ||
+        this.cursor.y > viewport.height - 40
+      ) {
+        await this.moveCursorTo(viewport.width * 0.52, viewport.height * 0.5, { speed });
+      }
     }
 
     const abs = Math.abs(amount);

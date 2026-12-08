@@ -196,18 +196,19 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     'browser_scroll',
     {
       title: 'Human Smooth Scroll',
-      description: 'Scrolls the Chrome page smoothly using incremental mouse-wheel bursts.',
+      description: 'Scrolls the Chrome page (or inner scrollable container like Google Maps feed) smoothly using mouse-wheel bursts.',
       inputSchema: {
         direction: z.enum(['up', 'down', 'left', 'right']),
         amount: z.number().optional().describe('Pixels to scroll (default 520)'),
+        target: z.string().optional().describe('Optional container selector or @eN ref to scroll inside'),
         speed: speedField,
         session: sessionField,
       },
     },
-    async ({ direction, amount, speed, session }) => {
+    async ({ direction, amount, target, speed, session }) => {
       const res = await getClient(session).call<{ direction: string; amount: number }>(
         'scroll',
-        { direction, amount: amount ?? 520, speed },
+        { direction, amount: amount ?? 520, target, speed },
         config.daemonOptions
       );
       return textResult(`Scrolled ${res.direction} by ${res.amount}px`);
