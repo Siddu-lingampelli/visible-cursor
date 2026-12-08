@@ -146,20 +146,36 @@ async function encodeFramesWithFfmpeg(
   fps: number
 ): Promise<boolean> {
   const inputPattern = path.join(framesDir, 'frame-%05d.png');
-  const isWebm = outputPath.toLowerCase().endsWith('.webm');
-  const args = [
-    '-y',
-    '-framerate',
-    String(fps),
-    '-i',
-    inputPattern,
-    '-vf',
-    'pad=ceil(iw/2)*2:ceil(ih/2)*2',
-    ...(isWebm
-      ? ['-c:v', 'libvpx-vp9', '-crf', '30', '-b:v', '0']
-      : ['-c:v', 'libx264', '-pix_fmt', 'yuv420p']),
-    outputPath,
-  ];
+  const lower = outputPath.toLowerCase();
+  const isWebm = lower.endsWith('.webm');
+  const isGif = lower.endsWith('.gif');
+
+  const args = isGif
+    ? [
+        '-y',
+        '-framerate',
+        String(fps),
+        '-i',
+        inputPattern,
+        '-vf',
+        `fps=${fps},scale=iw:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse`,
+        '-loop',
+        '0',
+        outputPath,
+      ]
+    : [
+        '-y',
+        '-framerate',
+        String(fps),
+        '-i',
+        inputPattern,
+        '-vf',
+        'pad=ceil(iw/2)*2:ceil(ih/2)*2',
+        ...(isWebm
+          ? ['-c:v', 'libvpx-vp9', '-crf', '30', '-b:v', '0']
+          : ['-c:v', 'libx264', '-pix_fmt', 'yuv420p']),
+        outputPath,
+      ];
 
   return new Promise<boolean>((resolve) => {
     const proc = spawn('ffmpeg', args, { stdio: 'ignore', windowsHide: true });

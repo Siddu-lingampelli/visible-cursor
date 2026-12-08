@@ -198,46 +198,27 @@ test('background daemon client starts Chrome, performs actions, and closes clean
   }
 });
 
-test('MCP stdio server responds to initialize and tools/list with full browser_* toolset', async () => {
+test('MCP stdio server defaults to lean browser_exec and supports --full-tools', async () => {
   const cliPath = path.join(distDir, 'cli.js');
-  const proc = spawn(process.execPath, [cliPath, 'mcp'], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-
-  const responses: Array<Record<string, unknown>> = [];
-  let buffer = '';
-
-  proc.stdout.on('data', (chunk) => {
-    buffer += String(chunk);
-    let idx: number;
-    while ((idx = buffer.indexOf('\n')) !== -1) {
-      const line = buffer.slice(0, idx).trim();
-      buffer = buffer.slice(idx + 1);
-      if (!line) continue;
-      try {
-        responses.push(JSON.parse(line) as Record<string, unknown>);
-      } catch {
-        // ignore
-      }
-    }
-  });
-
-  const sendMsg = (msg: Record<string, unknown>) => {
-    proc.stdin.write(`${JSON.stringify(msg)}\n`);
-  };
-
-  try {
-    sendMsg({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'initialize',
-      params: {
-        protocolVersion: '2024-11-05',
-        capabilities: {},
-        clientInfo: { name: 'test-client', version: '1.0.0' },
-      },
+  const inspectTools = async (extraArgs: string[]): Promise<string[]> => {
+    const proc = spawn(process.execPath, [cliPath, 'mcp', ...extraArgs], {
+      stdio: ['pipe', 'pipe', 'pipe'],
     });
-
+    const responses: Array<Record<string, unknown>> = [];
+    let buffer = '';
+    proc.stdout.on('data', (chunk) => {
+      buffer += String(chunk);
+      let idx: number;
+      while ((idx = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line) continue;
+        try {
+          responses.push(JSON.parse(line) as Record<string, unknown>);
+        } catch {}
+      }
+    });
+    const sendMsg = (msg: Record<string, unknown>) => proc.stdin.write(`${JSON.stringify(msg)}\n`);
     const waitForId = async (id: number) => {
       const deadline = Date.now() + 8000;
       while (Date.now() < deadline) {
@@ -247,49 +228,65 @@ test('MCP stdio server responds to initialize and tools/list with full browser_*
       }
       throw new Error(`Timed out waiting for MCP response id=${id}`);
     };
-
-    const initResp = await waitForId(1);
-    assert.ok(initResp.result);
-
-    sendMsg({ jsonrpc: '2.0', method: 'notifications/initialized' });
-    sendMsg({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
-
-    const listResp = await waitForId(2);
-    const tools = (listResp.result as { tools?: Array<{ name: string }> })?.tools ?? [];
-    const names = tools.map((t) => t.name);
-
-    for (const expected of [
-      'browser_open',
-      'browser_snapshot',
-      'browser_click',
-      'browser_find',
-      'browser_read',
-      'browser_download',
-      'browser_pdf',
-      'browser_clipboard',
-      'browser_set_env',
-      'browser_network_route',
-      'browser_diff',
-      'browser_record',
-      'browser_confirm',
-      'browser_drag',
-      'browser_select',
-      'browser_check',
-      'browser_upload',
-      'browser_dialog',
-      'browser_get',
-      'browser_state',
-      'browser_console',
-      'browser_type',
-      'browser_search',
-      'browser_scroll',
-      'browser_wait',
-      'browser_screenshot',
-    ]) {
-      assert.ok(names.includes(expected), `missing MCP tool ${expected}`);
+    try {
+      sendMsg({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'test-client', version: '1.0.0' },
+        },
+      });
+      const initResp = await waitForId(1);
+      assert.ok(initResp.result);
+      sendMsg({ jsonrpc: '2.0', method: 'notifications/initialized' });
+      sendMsg({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+      const listResp = await waitForId(2);
+      const tools = (listResp.result as { tools?: Array<{ name: string }> })?.tools ?? [];
+      return tools.map((t) => t.name);
+    } finally {
+      proc.kill();
     }
-  } finally {
-    proc.kill();
+  };
+
+  // Default lean mode: single browser_exec tool
+  const leanTools = await inspectTools([]);
+  assert.deepEqual(leanTools, ['browser_exec']);
+
+  // --full-tools mode: exposes browser_exec plus granular tools
+  const fullTools = await inspectTools(['--full-tools']);
+  for (const expected of [
+    'browser_exec',
+    'browser_open',
+    'browser_snapshot',
+    'browser_click',
+    'browser_find',
+    'browser_read',
+    'browser_download',
+    'browser_pdf',
+    'browser_clipboard',
+    'browser_set_env',
+    'browser_network_route',
+    'browser_diff',
+    'browser_record',
+    'browser_confirm',
+    'browser_drag',
+    'browser_select',
+    'browser_check',
+    'browser_upload',
+    'browser_dialog',
+    'browser_get',
+    'browser_state',
+    'browser_console',
+    'browser_type',
+    'browser_search',
+    'browser_scroll',
+    'browser_wait',
+    'browser_screenshot',
+  ]) {
+    assert.ok(fullTools.includes(expected), `missing MCP tool ${expected}`);
   }
 });
 
@@ -348,6 +345,12 @@ test('live Chrome verifies Shadow DOM, occlusion hit-test, semantic nth/within f
     await controller.click('css:#occluded-btn', { speed: 3.0 });
     assert.equal(await controller.getInfo('text', 'css:#adv-status'), 'occluded-btn-clicked');
 
+    // 4b. Occlusion check rejects target with pointer-events:none instead of false-passing via ancestor hit.contains(this)
+    await assert.rejects(
+      () => controller.click('css:#pe-none-btn', { speed: 3.0 }),
+      /pointer-events:none|occluded/
+    );
+
     // 5. Destructive action gating + confirmPendingAction
     await assert.rejects(
       () => controller.click('Delete Account', { speed: 3.0 }),
@@ -370,11 +373,17 @@ test('live Chrome verifies Shadow DOM, occlusion hit-test, semantic nth/within f
     await controller.waitFor({ text: 'api:{"mocked":true,"via":"cbh"}', timeoutMs: 3000 });
     await controller.unrouteNetwork();
 
-    // 8. File download tracking
+    // 8. File download tracking & directory-traversal sanitization
     const dlPath = path.join(tempRoot, 'downloaded-report.txt');
     const dl = await controller.download('Download Report', dlPath, { speed: 3.0 });
     assert.equal(dl.state, 'completed');
     assert.equal(fs.readFileSync(dl.filePath, 'utf8'), 'cursor-browser-human downloaded report payload');
+
+    const dlSafeDir = path.join(tempRoot, 'safe-dl');
+    const dlTrav = await controller.download('Download Traversal', dlSafeDir, { speed: 3.0 });
+    assert.equal(dlTrav.state, 'completed');
+    assert.equal(path.dirname(path.resolve(dlTrav.filePath)), path.resolve(dlSafeDir));
+    assert.ok(path.basename(dlTrav.filePath).endsWith('escaped-evil.txt'));
 
     // 9. PDF export & Clipboard
     const pdfPath = path.join(tempRoot, 'page.pdf');
@@ -397,13 +406,14 @@ test('live Chrome verifies Shadow DOM, occlusion hit-test, semantic nth/within f
       true
     );
 
-    // 11. Screencast recording + encrypted state + vault entry
-    const recDir = path.join(tempRoot, 'rec-frames');
-    await controller.recordStart(recDir, 10);
+    // 11. Screencast GIF recording + encrypted state + vault entry
+    const gifPath = path.join(tempRoot, 'walkthrough.gif');
+    await controller.recordStart(gifPath, 10);
     await controller.moveCursorTo(180, 220, { speed: 3.0 });
     const rec = await controller.recordStop();
     assert.ok(rec.frameCount >= 1);
-    assert.ok(fs.existsSync(path.join(rec.framesDir, 'manifest.json')));
+    assert.equal(rec.encodedVideo, true);
+    assert.equal(fs.readFileSync(gifPath).subarray(0, 6).toString('utf8'), 'GIF89a');
 
     const encStatePath = path.join(tempRoot, 'enc-state.json');
     await controller.storage('local', 'set', 'vault_k', 'v99');

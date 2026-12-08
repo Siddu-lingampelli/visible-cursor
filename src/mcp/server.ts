@@ -7,6 +7,8 @@ import type { SnapshotResult, TabInfo } from '../types.js';
 export interface McpServerConfig {
   defaultSession?: string;
   daemonOptions?: EnsureDaemonOptions;
+  /** When true (or CURSOR_BROWSER_MCP_FULL=1), registers all individual granular browser_* tools in addition to browser_exec. */
+  fullTools?: boolean;
 }
 
 function textResult(text: string) {
@@ -37,6 +39,72 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
   });
 
   const sessionField = z.string().optional().describe('Optional isolated browser session name');
+
+  // Primary compact single-tool dispatcher (keeps LLM tool schemas tiny & fast)
+  server.registerTool(
+    'browser_exec',
+    {
+      title: 'Execute Visible-Cursor Chrome Action',
+      description: [
+        'Drives visible Chrome/Chromium with a glowing human cursor (never headless page.click).',
+        'Actions & params:',
+        '  open {url} | snapshot {includeContext?} | read | get {what,target?,attr?}',
+        '  search {query,url?,engine?} | click {target,force?,speed?} | dblclick {target} | rightclick {target} | hover {target}',
+        '  type {target,text,clear?,submit?} | drag {source,target} | select {target,values,by?} | check/uncheck {target}',
+        '  find {by:"role|text|label|placeholder|testid|css",value,findAction?,nth?,within?,text?}',
+        '  scroll {direction:"up|down|left|right",amount?,target?} | press {key} | wait {ms?|target?|text?|urlGlob?|idle?}',
+        '  upload {target,files} | download {target,savePath?} | pdf {filePath,landscape?} | clipboard {op:"read|write",text?}',
+        '  screenshot {annotate?,fullPage?,filePath?} | diffSnapshot | diffUrl {url1,url2} | recordStart/recordStop',
+        '  back | forward | reload | tabs | tabNew {url?} | tabSwitch/tabClose {target} | dialog {op,promptText?}',
+        '  setViewport {width,height,mobile?} | setGeo {latitude,longitude} | setTimezone {timezoneId} | setMedia {colorScheme}',
+        '  networkRoute/networkUnroute/networkBlock/networkBody/network | cookies | storage | stateSave/stateLoad | console | errors | confirm/deny {id} | close',
+      ].join('\n'),
+      inputSchema: {
+        action: z.string().describe('Action name (e.g. open, snapshot, search, click, type, find, read, scroll, screenshot, close)'),
+        params: z.record(z.unknown()).optional().describe('Action parameters object'),
+        session: sessionField,
+      },
+    },
+    async ({ action, params, session }) => {
+      const client = getClient(session);
+      const args = params ?? {};
+
+      if (action === 'close') {
+        const closed = await client.closeIfRunning();
+        return textResult(closed ? 'Browser session closed.' : 'No active browser session found.');
+      }
+
+      if (action === 'snapshot') {
+        const snap = await client.call<SnapshotResult>('snapshot', args, config.daemonOptions);
+        return textResult(snap.text);
+      }
+
+      if (action === 'screenshot') {
+        const res = await client.call<{ base64: string; filePath?: string }>(
+          'screenshot',
+          args,
+          config.daemonOptions
+        );
+        return {
+          content: [
+            ...(res.filePath ? [{ type: 'text' as const, text: `Saved screenshot to ${res.filePath}` }] : []),
+            { type: 'image' as const, data: res.base64, mimeType: 'image/png' },
+          ],
+        };
+      }
+
+      const res = await client.call(action, args, config.daemonOptions);
+      return textResult(JSON.stringify(res, null, 2));
+    }
+  );
+
+  const useFullTools = Boolean(config.fullTools || process.env.CURSOR_BROWSER_MCP_FULL === '1');
+  if (!useFullTools) {
+    const transport = new StdioServerTransport();
+    await server.connect(transport);
+    return;
+  }
+
   const speedField = z
     .number()
     .min(0.25)

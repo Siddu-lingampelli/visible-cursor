@@ -159,7 +159,7 @@ Automation & Integrations:
   run "<goal>"                  Autonomous AI agent loop driving Chrome with visible cursor
     [--vision] [--max-steps N] [--provider openai|anthropic|gemini|openrouter|ollama] [--model ...]
   demo                          Launch live visual demo in Chrome (works offline)
-  mcp                           Start MCP stdio server for ONE / Claude / Codex / Antigravity
+  mcp [--full-tools]            Start MCP stdio server (lean browser_exec by default; --full-tools exposes all granular tools)
   sessions                      List active browser sessions
   close                         Close Chrome & stop daemon for current session
 
@@ -245,7 +245,11 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   const daemon = new DaemonClient(session);
 
   if (command === 'mcp') {
-    await startMcpServer({ defaultSession: session, daemonOptions: daemonOpts });
+    await startMcpServer({
+      defaultSession: session,
+      daemonOptions: daemonOpts,
+      fullTools: Boolean(flags['full-tools']),
+    });
     return;
   }
 

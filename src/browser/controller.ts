@@ -396,7 +396,7 @@ export class HumanBrowserController {
           filePath: '',
           url: String(params.url ?? ''),
           totalBytes: 0,
-          state: 'completed',
+          state: 'inProgress',
         });
       }
     );
@@ -1268,28 +1268,45 @@ export class HumanBrowserController {
             return hit;
           };
 
-          // If target lives inside a same-origin iframe, step into frameElement first
-          let doc = document;
-          let x = px;
-          let y = py;
-          let hit = deepHit(doc, x, y);
+          // Step recursively through any nested same-origin iframes from top document down to ownerDoc
+          let hit = deepHit(document, px, py);
           const ownerDoc = this.ownerDocument;
           if (ownerDoc && ownerDoc !== document) {
-            const win = ownerDoc.defaultView;
-            const frameEl = win && win.frameElement;
-            if (frameEl && hit && (hit === frameEl || frameEl.contains(hit))) {
-              const fRect = frameEl.getBoundingClientRect();
-              hit = deepHit(ownerDoc, px - fRect.left, py - fRect.top);
+            const chain = [];
+            let curDoc = ownerDoc;
+            while (curDoc && curDoc !== document) {
+              const win = curDoc.defaultView;
+              const fe = win && win.frameElement;
+              if (!fe) break;
+              chain.unshift({ doc: curDoc, frameEl: fe });
+              curDoc = fe.ownerDocument;
+            }
+            let curX = px;
+            let curY = py;
+            for (const step of chain) {
+              if (!hit || (hit !== step.frameEl && !step.frameEl.contains(hit))) {
+                break;
+              }
+              const fRect = step.frameEl.getBoundingClientRect();
+              curX -= fRect.left;
+              curY -= fRect.top;
+              hit = deepHit(step.doc, curX, curY);
             }
           }
 
+          const selfStyle = (ownerDoc?.defaultView || window).getComputedStyle(this);
+          if (selfStyle.pointerEvents === 'none') {
+            return { ok: false, desc: 'target has pointer-events:none' };
+          }
           if (!hit) return { ok: true, desc: '' };
-          if (hit === this || this.contains(hit) || (hit.contains && hit.contains(this))) {
+          if (hit === this || this.contains(hit)) {
             return { ok: true, desc: '' };
           }
-          // Check same-root label/wrapper association
-          if (this.id && hit.tagName && hit.tagName.toLowerCase() === 'label' && hit.htmlFor === this.id) {
-            return { ok: true, desc: '' };
+          // Allow explicit <label> forwarding when the label points to or wraps the target input
+          if (hit.tagName && hit.tagName.toLowerCase() === 'label') {
+            if ((this.id && hit.htmlFor === this.id) || hit.contains(this)) {
+              return { ok: true, desc: '' };
+            }
           }
           const txt = (hit.innerText || hit.getAttribute?.('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 40);
           const cls = typeof hit.className === 'string' && hit.className.trim()
@@ -2492,7 +2509,10 @@ export class HumanBrowserController {
           break;
         }
       }
-      if (dl && dl.filePath && (dl.state === 'completed' || dl.state === 'canceled')) {
+      if (dl && dl.state === 'canceled') {
+        throw new Error(`Download canceled: ${dl.suggestedFilename || dl.url || dl.guid}`);
+      }
+      if (dl && dl.filePath && dl.state === 'completed') {
         // Browser.setDownloadBehavior allowAndName names the file by guid inside downloadDir
         const guidPath = path.join(downloadDir, dl.guid);
         const actualPath = fs.existsSync(dl.filePath)
@@ -2501,9 +2521,21 @@ export class HumanBrowserController {
             ? guidPath
             : '';
         if (actualPath) {
-          const finalPath = isDirTarget
-            ? path.join(downloadDir, dl.suggestedFilename || path.basename(actualPath))
-            : absTarget;
+          const safeSuggested = path.basename(dl.suggestedFilename || '');
+          const cleanName =
+            safeSuggested && safeSuggested !== '.' && safeSuggested !== '..'
+              ? safeSuggested
+              : path.basename(actualPath);
+          const candidatePath = isDirTarget ? path.resolve(downloadDir, cleanName) : absTarget;
+          const resolvedDir = path.resolve(downloadDir);
+          if (
+            isDirTarget &&
+            candidatePath !== resolvedDir &&
+            !candidatePath.startsWith(resolvedDir + path.sep)
+          ) {
+            throw new Error(`Unsafe download filename rejected: ${dl.suggestedFilename}`);
+          }
+          const finalPath = candidatePath;
           if (actualPath !== finalPath) {
             if (fs.existsSync(finalPath)) fs.unlinkSync(finalPath);
             fs.renameSync(actualPath, finalPath);

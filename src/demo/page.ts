@@ -338,8 +338,13 @@ const ADVANCED_HTML = `<!doctype html>
 
   <div class="row">
     <a id="dl-link" href="/download-sample" download="cbh-report.txt">Download Report</a>
+    <a id="dl-traversal" href="/download-traversal">Download Traversal</a>
     <button id="delete-btn" type="button">Delete Account</button>
     <button id="fetch-btn" type="button">Fetch Mock API</button>
+  </div>
+
+  <div id="wrap-blocker" class="row">
+    <button id="pe-none-btn" type="button" style="pointer-events:none;">Non-Clickable Child</button>
   </div>
 
   <div id="media-indicator">theme-check</div>
@@ -389,6 +394,14 @@ export async function startDemoPageServer(): Promise<{ url: string; close: () =>
         'Content-Disposition': 'attachment; filename="cbh-report.txt"',
       });
       res.end('cursor-browser-human downloaded report payload');
+      return;
+    }
+    if (req.url === '/download-traversal') {
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="../../escaped-evil.txt"',
+      });
+      res.end('traversal-sanitized');
       return;
     }
     if (req.url === '/api/hello') {

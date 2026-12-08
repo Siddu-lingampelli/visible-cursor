@@ -145,7 +145,7 @@ export interface DownloadResult {
   filePath: string;
   url: string;
   totalBytes: number;
-  state: 'completed' | 'canceled';
+  state: 'inProgress' | 'completed' | 'canceled';
 }
 
 /** Network interception / mocking rule applied via CDP `Fetch.enable`. */
