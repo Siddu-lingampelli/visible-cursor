@@ -447,7 +447,7 @@ export async function dispatchControllerAction(
     case 'setMode':
       return controller.setMode(args.mode === 'fast' ? 'fast' : 'human') as unknown as Record<string, unknown>;
     case 'setTheme':
-      return controller.setTheme(String(args.theme ?? 'glacial-cyan') as CursorTheme) as unknown as Record<string, unknown>;
+      return controller.setTheme(String(args.theme ?? 'one') as CursorTheme) as unknown as Record<string, unknown>;
     case 'getTheme':
       return { theme: controller.getTheme() };
     case 'cursor':
@@ -484,7 +484,7 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
       undefined,
   };
 
-  const theme = ((typeof flags.theme === 'string' ? flags.theme : process.env.CURSOR_BROWSER_THEME) ?? 'glacial-cyan') as CursorTheme;
+  const theme = ((typeof flags.theme === 'string' ? flags.theme : process.env.CURSOR_BROWSER_THEME) ?? 'one') as CursorTheme;
 
   const controller = new HumanBrowserController();
   const launchInfo = await controller.start({

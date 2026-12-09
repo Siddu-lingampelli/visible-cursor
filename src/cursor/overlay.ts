@@ -37,14 +37,63 @@ export const CURSOR_THEMES: Record<string, [number, number, number]> = {
   'tangerine-orange': [250, 112, 22],
   'toasted-caramel': [194, 131, 77],
   'turquoise-teal': [21, 180, 160],
+  // 'one' is a special gradient theme (handled separately in buildCursorOverlayScript)
+  // Using a representative RGB for theme resolution fallback
+  'one': [121, 144, 249],
 };
 
-/** Default theme name. */
-export const DEFAULT_THEME = 'glacial-cyan';
+/** Default theme name: ONE's signature gradient. */
+export const DEFAULT_THEME = 'one';
+
+/** Gradient stops for the `one` theme (top -> bottom). */
+export interface OneGradientStop {
+  offset: string;
+  color: string;
+}
+
+export const ONE_GRADIENT_STOPS: OneGradientStop[] = [
+  { offset: '0%', color: '#7990f9' },
+  { offset: '50%', color: '#8981f6' },
+  { offset: '100%', color: '#f18798' },
+];
+
+/** Representative RGB for `one` (gradient top); used for border/glow fallbacks where a solid is needed. */
+export const ONE_RGB: [number, number, number] = [121, 144, 249];
+
+/** Violet mid-stop of the `one` gradient; drives the main ambient glow. */
+export const ONE_GLOW_RGBA = '137, 129, 246';
+
+/**
+ * Fully resolved theme used by the injected in-page overlay.
+ * `gradientFill` (the unit-gradient SVG fill) is set only for `one`; null otherwise.
+ */
+export interface CursorThemeSpec {
+  name: string;
+  isOne: boolean;
+  /** Gradient fill (`url(#cbh-one-grad)`) when isOne; null otherwise (solid `rgb(var(--cbh-rgb))` path fill). */
+  gradientFill: 'url(#cbh-one-grad)' | null;
+  /** Representative solid rgb used by CSS custom property --cbh-rgb. */
+  rgb: [number, number, number];
+}
+
+/** Resolve any theme string (name or #rrggbb hex) to a full overlay spec. Unknown -> `one`. */
+export function resolveCursorThemeSpec(theme: string): CursorThemeSpec {
+  const trimmed = theme.trim();
+  if (trimmed === 'one') {
+    return {
+      name: 'one',
+      isOne: true,
+      gradientFill: 'url(#cbh-one-grad)',
+      rgb: ONE_RGB,
+    };
+  }
+  const rgb = resolveThemeRgb(trimmed);
+  return { name: trimmed, isOne: false, gradientFill: null, rgb };
+}
 
 /**
  * Resolve a theme (name or #rrggbb hex) to an [r, g, b] tuple.
- * Returns default theme RGB if unknown.
+ * Returns the default (`one`) representative RGB if unknown.
  */
 export function resolveThemeRgb(theme: string): [number, number, number] {
   const trimmed = theme.trim();
@@ -55,7 +104,7 @@ export function resolveThemeRgb(theme: string): [number, number, number] {
     const b = parseInt(trimmed.slice(5, 7), 16);
     return [r, g, b];
   }
-  // Named theme
+  // Named theme (includes 'one' mid/top representative)
   if (CURSOR_THEMES[trimmed]) {
     return CURSOR_THEMES[trimmed];
   }
@@ -76,16 +125,25 @@ export function resolveThemeRgb(theme: string): [number, number, number] {
  */
 export function buildCursorOverlayScript(initialState: CursorState, theme: string = DEFAULT_THEME): string {
   const initialJson = JSON.stringify(initialState);
-  const [r, g, b] = resolveThemeRgb(theme);
+  const spec = resolveCursorThemeSpec(theme);
+  const [r, g, b] = spec.rgb;
+  const themeRgbString = `${r}, ${g}, ${b}`;
+  /**
+   * Serialize the theme for the in-page `setTheme` live switch.
+   * The overlay resolves the name itself (ONE gradient + border blends are in-page
+   * concern), so pass the resolved name, falling back through the representative RGB.
+   */
+  const themeArgString = spec.isOne ? 'one' : spec.name;
 
   return `(() => {
   const HOST_ID = ${JSON.stringify(CURSOR_HOST_ID)};
   const INITIAL = ${initialJson};
-  const THEME_RGB = "${r}, ${g}, ${b}";
+  const THEME_RGB = "${themeRgbString}";
+  const THEME_ARG = ${JSON.stringify(themeArgString)};
 
   if (window.__cbhCursorInstalled && window.__cbhCursor) {
     window.__cbhCursor.setState(INITIAL);
-    window.__cbhCursor.setTheme(THEME_RGB);
+    window.__cbhCursor.setTheme(THEME_ARG);
     return;
   }
   window.__cbhCursorInstalled = true;
@@ -110,6 +168,27 @@ export function buildCursorOverlayScript(initialState: CursorState, theme: strin
   let viewportNotchEl = null;
   let notchDotEl = null;
   let notchTextEl = null;
+  // Live-switchable theme: starts from the server-side spec, may be replaced via setTheme().
+  let themeSpec = { name: THEME_ARG, rgb: THEME_RGB, isOne: THEME_ARG === 'one' };
+  let themeName = THEME_ARG;
+
+  function isOneTheme() { return themeName === 'one'; }
+
+  /** Apply the current theme to the host: --cbh-rgb + gradient/solid path fills + border/notch classes. */
+  function applyTheme() {
+    if (!host) return;
+    host.style.setProperty('--cbh-rgb', themeSpec.rgb);
+    host.classList.toggle('cbh-one', isOneTheme());
+    const fill = isOneTheme() ? 'url(#cbh-one-grad)' : 'rgb(var(--cbh-rgb))';
+    if (pointerEl) {
+      const paths = pointerEl.querySelectorAll('path');
+      // Only the leading (cursor arrow) and mascot dome paths recolor; rect eyes stay #0b0d12.
+      paths.forEach((p) => {
+        if (p.closest('.cbh-mascot') && p.tagName.toLowerCase() === 'rect') return;
+        p.setAttribute('fill', fill);
+      });
+    }
+  }
 
   function ensureMounted() {
     const rootTarget = document.documentElement || document.body;
@@ -173,17 +252,31 @@ export function buildCursorOverlayScript(initialState: CursorState, theme: strin
         /* Solid cursor: soft ambient glow + subtle ground shadow, no outline, no dark center */
         filter: drop-shadow(0 0 8px rgba(var(--cbh-rgb), 0.45)) drop-shadow(0 2px 6px rgba(0, 0, 0, 0.35));
       }
+      :host(.cbh-one) .cbh-arrow {
+        /* ONE: violet-coral ambient glow */
+        filter: drop-shadow(0 0 8px rgba(137, 129, 246, 0.5)) drop-shadow(0 0 12px rgba(241, 135, 152, 0.25)) drop-shadow(0 2px 5px rgba(0, 0, 0, 0.35));
+      }
       .cbh-cursor-wrap .cbh-arrow path {
         stroke: none;
         fill: rgb(var(--cbh-rgb));
+      }
+      :host(.cbh-one) .cbh-cursor-wrap .cbh-arrow path {
+        fill: url(#cbh-one-grad);
       }
       .cbh-cursor-wrap.pressed .cbh-arrow {
         transform: scale(0.84);
         filter: drop-shadow(0 0 10px rgba(var(--cbh-rgb), 0.6)) drop-shadow(0 1px 4px rgba(0, 0, 0, 0.4));
       }
+      :host(.cbh-one) .cbh-cursor-wrap.pressed .cbh-arrow {
+        filter: drop-shadow(0 0 10px rgba(137, 129, 246, 0.65)) drop-shadow(0 0 14px rgba(241, 135, 152, 0.35)) drop-shadow(0 1px 4px rgba(0, 0, 0, 0.4));
+      }
       .cbh-cursor-wrap.typing .cbh-arrow,
       .cbh-cursor-wrap.dragging .cbh-arrow {
         filter: drop-shadow(0 0 8px rgba(var(--cbh-rgb), 0.45)) drop-shadow(0 2px 6px rgba(0, 0, 0, 0.35));
+      }
+      :host(.cbh-one) .cbh-cursor-wrap.typing .cbh-arrow,
+      :host(.cbh-one) .cbh-cursor-wrap.dragging .cbh-arrow {
+        filter: drop-shadow(0 0 8px rgba(137, 129, 246, 0.5)) drop-shadow(0 0 12px rgba(241, 135, 152, 0.25)) drop-shadow(0 2px 5px rgba(0, 0, 0, 0.35));
       }
       /* ONE gumdrop dome mascot buddy next to cursor tail */
       .cbh-mascot {
@@ -195,12 +288,18 @@ export function buildCursorOverlayScript(initialState: CursorState, theme: strin
         pointer-events: none;
         filter: drop-shadow(0 0 6px rgba(var(--cbh-rgb), 0.6)) drop-shadow(0 2px 4px rgba(0, 0, 0, 0.35));
       }
+      :host(.cbh-one) .cbh-mascot {
+        filter: drop-shadow(0 0 8px rgba(137, 129, 246, 0.5)) drop-shadow(0 0 12px rgba(241, 135, 152, 0.25)) drop-shadow(0 2px 5px rgba(0, 0, 0, 0.35));
+      }
       .cbh-cursor-wrap.pressed .cbh-mascot {
         transform: scale(0.88);
       }
       .cbh-mascot path {
         stroke: none;
         fill: rgb(var(--cbh-rgb));
+      }
+      :host(.cbh-one) .cbh-mascot path {
+        fill: url(#cbh-one-grad);
       }
       .cbh-mascot rect {
         fill: #0b0d12;
@@ -285,6 +384,42 @@ export function buildCursorOverlayScript(initialState: CursorState, theme: strin
         bottom: -24px;
         right: -24px;
       }
+      :host(.cbh-one) .cbh-viewport-border {
+        /* ONE: periwinkle -> violet -> coral blend, top corners/edges cool, bottom warm */
+        border-color: transparent;
+        background:
+          linear-gradient(to bottom, rgba(121, 144, 249, 0.55), rgba(137, 129, 246, 0.5) 50%, rgba(241, 135, 152, 0.5)) border-box;
+        -webkit-mask: linear-gradient(#fff 0 0) padding-box, linear-gradient(#fff 0 0);
+        -webkit-mask-composite: xor;
+        mask-composite: exclude;
+        box-shadow:
+          0 0 0 1px rgba(121, 144, 249, 0.18) inset,
+          0 0 24px 4px rgba(137, 129, 246, 0.28) inset,
+          0 0 32px 8px rgba(241, 135, 152, 0.18);
+      }
+      :host(.cbh-one) .cbh-viewport-border::before {
+        background: radial-gradient(circle at center, rgba(121, 144, 249, 0.55) 0%, rgba(121, 144, 249, 0) 70%);
+      }
+      :host(.cbh-one) .cbh-viewport-border::after {
+        background: radial-gradient(circle at center, rgba(241, 135, 152, 0.5) 0%, rgba(241, 135, 152, 0) 70%);
+      }
+      :host(.cbh-one) .cbh-viewport-border.pulse {
+        animation: cbh-border-pulse-one 2.8s ease-in-out infinite;
+      }
+      @keyframes cbh-border-pulse-one {
+        0%, 100% {
+          box-shadow:
+            0 0 0 1px rgba(121, 144, 249, 0.18) inset,
+            0 0 24px 4px rgba(137, 129, 246, 0.28) inset,
+            0 0 32px 8px rgba(241, 135, 152, 0.18);
+        }
+        50% {
+          box-shadow:
+            0 0 0 1px rgba(121, 144, 249, 0.35) inset,
+            0 0 36px 8px rgba(137, 129, 246, 0.45) inset,
+            0 0 48px 16px rgba(241, 135, 152, 0.3);
+        }
+      }
       .cbh-viewport-border.show {
         opacity: 1;
       }
@@ -331,6 +466,14 @@ export function buildCursorOverlayScript(initialState: CursorState, theme: strin
         transition: opacity 220ms ease, transform 220ms ease;
         z-index: 1;
       }
+      :host(.cbh-one) .cbh-viewport-notch {
+        border-color: rgba(137, 129, 246, 0.72);
+        box-shadow:
+          0 4px 20px rgba(0, 0, 0, 0.45),
+          0 0 18px rgba(137, 129, 246, 0.35),
+          0 0 22px rgba(241, 135, 152, 0.18),
+          inset 0 0 0 1px rgba(137, 129, 246, 0.12);
+      }
       .cbh-viewport-notch.show {
         opacity: 1;
         transform: translateX(-50%) translateY(0);
@@ -342,6 +485,10 @@ export function buildCursorOverlayScript(initialState: CursorState, theme: strin
         background: rgb(var(--cbh-rgb));
         box-shadow: 0 0 8px rgba(var(--cbh-rgb), 0.9), 0 0 16px rgba(var(--cbh-rgb), 0.5);
         animation: cbh-dot-pulse 1.6s ease-in-out infinite;
+      }
+      :host(.cbh-one) .cbh-notch-dot {
+        background: linear-gradient(135deg, #7990f9 0%, #8981f6 50%, #f18798 100%);
+        box-shadow: 0 0 8px rgba(137, 129, 246, 0.9), 0 0 16px rgba(241, 135, 152, 0.5);
       }
       @keyframes cbh-dot-pulse {
         0%, 100% { opacity: 0.6; transform: scale(1); }
@@ -380,18 +527,34 @@ export function buildCursorOverlayScript(initialState: CursorState, theme: strin
     pointerEl.className = 'cbh-cursor-wrap';
 
     // Arrow tip sits at (2, 2) inside viewBox so translate3d(x - 2, y - 2, 0) aligns tip precisely
-    // Single solid-filled path for the cursor arrow, plus ONE gumdrop dome mascot buddy
+    // Single solid-filled path for the cursor arrow, plus ONE gumdrop dome mascot buddy.
+    // one: url(#cbh-one-grad) on both paths; solid themes: rgb(var(--cbh-rgb)). Class toggles handle live switches.
+    const fillAttr = isOneTheme() ? 'url(#cbh-one-grad)' : 'rgb(var(--cbh-rgb))';
     pointerEl.innerHTML = \`
       <svg class="cbh-arrow" viewBox="0 0 26 30" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <linearGradient id="cbh-one-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#7990f9" />
+            <stop offset="50%" stop-color="#8981f6" />
+            <stop offset="100%" stop-color="#f18798" />
+          </linearGradient>
+        </defs>
         <path
           d="M2.5 2.5L2.5 23.5L7.9 18.4L12.1 26.8L15.4 25.1L11.3 16.8L18.8 16.8L2.5 2.5Z"
-          fill="rgb(var(--cbh-rgb))"
+          fill="\${fillAttr}"
         />
       </svg>
       <svg class="cbh-mascot" viewBox="0 0 32 26" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <linearGradient id="cbh-one-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#7990f9" />
+            <stop offset="50%" stop-color="#8981f6" />
+            <stop offset="100%" stop-color="#f18798" />
+          </linearGradient>
+        </defs>
         <path
           d="M 16 2 C 24.5 2 30 10.5 30 18 C 30 23.2 26 24.5 16 24.5 C 6 24.5 2 23.2 2 18 C 2 10.5 7.5 2 16 2 Z"
-          fill="rgb(var(--cbh-rgb))"
+          fill="\${fillAttr}"
         />
         <rect x="10.2" y="10.5" width="3.1" height="4.8" rx="1.55" fill="#0b0d12" />
         <rect x="18.7" y="10.5" width="3.1" height="4.8" rx="1.55" fill="#0b0d12" />
@@ -409,8 +572,8 @@ export function buildCursorOverlayScript(initialState: CursorState, theme: strin
     shadow.appendChild(viewportNotchEl);
     rootTarget.appendChild(host);
 
-    // Set CSS custom property for theme color
-    host.style.setProperty('--cbh-rgb', state.themeRgb);
+    // Apply theme (sets --cbh-rgb + .cbh-one class + initial path fills)
+    applyTheme();
 
     render();
     return true;
@@ -510,13 +673,47 @@ export function buildCursorOverlayScript(initialState: CursorState, theme: strin
       ensureMounted();
       render();
     },
-    setTheme(rgb) {
-      if (typeof rgb === 'string') {
-        state.themeRgb = rgb;
-        if (host) {
-          host.style.setProperty('--cbh-rgb', rgb);
-        }
+    setTheme(theme) {
+      // Accepts 'one', a solid theme name, #rrggbb, or anlegacy "r, g, b" string.
+      if (typeof theme !== 'string') return;
+      ensureMounted();
+      const trimmed = theme.trim();
+      if (trimmed === 'one') {
+        themeName = 'one';
+        themeSpec = { name: 'one', rgb: '121, 144, 249', isOne: true };
+        state.themeRgb = themeSpec.rgb;
+        applyTheme();
+        return;
       }
+      // #rrggbb -> "r, g, b"
+      const hexMatch = /^#[0-9a-fA-F]{6}$/.test(trimmed) ? trimmed : null;
+      if (hexMatch) {
+        const r = parseInt(trimmed.slice(1, 3), 16);
+        const g = parseInt(trimmed.slice(3, 5), 16);
+        const b = parseInt(trimmed.slice(5, 7), 16);
+        themeName = trimmed;
+        themeSpec = { name: trimmed, rgb: r + ', ' + g + ', ' + b, isOne: false };
+        state.themeRgb = themeSpec.rgb;
+        applyTheme();
+        return;
+      }
+      // Named solid themes are resolved server-side; in-page we get an "r, g, b" string.
+      if (/^\\d{1,3},\\s*\\d{1,3},\\s*\\d{1,3}$/.test(trimmed)) {
+        themeName = 'solid';
+        themeSpec = { name: 'solid', rgb: trimmed, isOne: false };
+        state.themeRgb = trimmed;
+        applyTheme();
+        return;
+      }
+      // Unknown name: ignore (keep current).
+      // Forgiving fallback: treat as solid default one only when explicitly 'one'.
+      themeName = trimmed;
+      themeSpec = { name: trimmed, rgb: '121, 144, 249', isOne: false };
+      state.themeRgb = themeSpec.rgb;
+      applyTheme();
+    },
+    getTheme() {
+      return { theme: themeName, rgb: themeSpec.rgb, isOne: isOneTheme() };
     },
     getPosition() {
       return { x: state.x, y: state.y, visible: state.visible, mode: state.mode };

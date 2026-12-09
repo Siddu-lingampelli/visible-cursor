@@ -204,8 +204,12 @@ export interface RecordingResult {
 /** Input execution mode: 'human' renders visible curved Bezier motion + typed cadence; 'fast' dispatches instant CDP actions. */
 export type InputMode = 'human' | 'fast';
 
-/** Cursor theme: one of 30 built-in names or a custom #rrggbb hex string. */
+/**
+ * Cursor theme: `'one'` (signature gradient, default), one of 30 solid built-in
+ * names, or a custom #rrggbb hex string.
+ */
 export type CursorTheme =
+  | 'one'
   | 'apricot-peach'
   | 'cadet-teal'
   | 'chartreuse-lime'

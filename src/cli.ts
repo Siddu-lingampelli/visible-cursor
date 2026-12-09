@@ -220,7 +220,7 @@ Global Options:
   --chrome-path <path>          Custom Chrome/Chromium executable path
   --profile <dir>               Custom Chrome user-data-dir path
   --width <px> --height <px>    Initial Chrome window dimensions (default: 1366x880)
-  --theme <name|#hex>           Cursor theme: 30 built-ins (glacial-cyan, tangerine-orange, etc.) or custom #rrggbb
+  --theme <name|#hex>           Cursor theme: 'one' gradient (default), 30 solid built-ins, or custom #rrggbb
   --json                        Output JSON
 `;
 }
@@ -490,13 +490,14 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     const { CURSOR_THEMES, DEFAULT_THEME } = await import('./cursor/overlay.js');
     const lines = Object.entries(CURSOR_THEMES).map(([name, [r, g, b]]) => {
       const hex = '#' + [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('');
-      const star = name === DEFAULT_THEME ? ' (default)' : '';
-      return `  ${name.padEnd(22)} ${hex}${star}`;
+      const star = name === DEFAULT_THEME ? ' (default - signature gradient)' : '';
+      const extra = name === 'one' ? '  #7990f9 -> #8981f6 -> #f18798 gradient' : '';
+      return `  ${name.padEnd(22)} ${hex}${star}${extra}`;
     });
     printOutput(
       { themes: Object.keys(CURSOR_THEMES), default: DEFAULT_THEME },
       asJson,
-      `Available cursor themes (30 built-in + custom #rrggbb):\n${lines.join('\n')}`
+      `Available cursor themes (one gradient + 30 solid + custom #rrggbb):\n${lines.join('\n')}`
     );
     return;
   }

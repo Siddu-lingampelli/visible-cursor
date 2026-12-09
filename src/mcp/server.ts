@@ -1030,7 +1030,7 @@ export function createMcpServer(config: McpServerConfig = {}): {
     {
       title: 'Set Cursor Theme',
       description:
-        'Changes the visible cursor & corner-glow color live. Built-in themes: glacial-cyan, tangerine-orange, coral-rose, etc. Or custom #rrggbb hex.',
+        "Changes the visible cursor & corner-glow color live. 'one' = signature gradient (default); solid themes: tangerine-orange, coral-rose, etc. Or custom #rrggbb hex.",
       inputSchema: {
         theme: z.string().describe('Theme name (e.g. tangerine-orange) or #rrggbb hex'),
         session: sessionField,

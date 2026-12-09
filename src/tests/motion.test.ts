@@ -720,27 +720,28 @@ test('runAgentTask with --no-verify-grounding (verifyGrounding:false) accepts un
 test('resolveThemeRgb returns correct RGB for all 30 built-in themes', async () => {
   // Import at runtime to avoid TS issues
   const { CURSOR_THEMES, resolveThemeRgb, DEFAULT_THEME } = await import('../cursor/overlay.js');
-  // Test all 30 built-in themes
+  // Test all 30 built-in themes (plus `one`)
   for (const [name, [r, g, b]] of Object.entries(CURSOR_THEMES)) {
     const resolved = resolveThemeRgb(name);
     assert.deepEqual(resolved, [r, g, b], `Theme ${name} should resolve to [${r}, ${g}, ${b}]`);
   }
-  // Default theme should be glacial-cyan
+  // Default theme should be `one` (signature gradient)
+  assert.equal(DEFAULT_THEME, 'one');
   const defaultRgb = resolveThemeRgb(DEFAULT_THEME);
   assert.deepEqual(defaultRgb, CURSOR_THEMES[DEFAULT_THEME]);
 });
 
 test('resolveThemeRgb parses custom #rrggbb hex strings', async () => {
-  const { resolveThemeRgb, CURSOR_THEMES } = await import('../cursor/overlay.js');
+  const { resolveThemeRgb, CURSOR_THEMES, DEFAULT_THEME } = await import('../cursor/overlay.js');
   assert.deepEqual(resolveThemeRgb('#ff0000'), [255, 0, 0]);
   assert.deepEqual(resolveThemeRgb('#00ff00'), [0, 255, 0]);
   assert.deepEqual(resolveThemeRgb('#0000ff'), [0, 0, 255]);
   assert.deepEqual(resolveThemeRgb('#abcdef'), [0xab, 0xcd, 0xef]);
   assert.deepEqual(resolveThemeRgb('#ABCDEF'), [0xab, 0xcd, 0xef]); // case-insensitive
-  // Unknown theme falls back to default
-  assert.deepEqual(resolveThemeRgb('unknown-theme'), CURSOR_THEMES['glacial-cyan']);
+  // Unknown theme falls back to default (`one` representative)
+  assert.deepEqual(resolveThemeRgb('unknown-theme'), CURSOR_THEMES[DEFAULT_THEME]);
   // Invalid hex falls back to default
-  assert.deepEqual(resolveThemeRgb('#zzzzzz'), CURSOR_THEMES['glacial-cyan']);
+  assert.deepEqual(resolveThemeRgb('#zzzzzz'), CURSOR_THEMES[DEFAULT_THEME]);
 });
 
 test('buildCursorOverlayScript includes theme CSS variable', async () => {
@@ -750,6 +751,45 @@ test('buildCursorOverlayScript includes theme CSS variable', async () => {
   assert.ok(script.includes('--cbh-rgb'), 'Script should include --cbh-rgb CSS variable');
   // Should contain the RGB values for tangerine-orange
   assert.ok(script.includes('250, 112, 22'), 'Script should contain theme RGB values');
+});
+
+test('resolveCursorThemeSpec resolves `one` gradient and solid themes', async () => {
+  const { resolveCursorThemeSpec, ONE_RGB } = await import('../cursor/overlay.js');
+  const one = resolveCursorThemeSpec('one');
+  assert.equal(one.isOne, true);
+  assert.equal(one.gradientFill, 'url(#cbh-one-grad)');
+  assert.deepEqual(one.rgb, ONE_RGB);
+
+  const solid = resolveCursorThemeSpec('scarlet-red');
+  assert.equal(solid.isOne, false);
+  assert.equal(solid.gradientFill, null);
+  assert.deepEqual(solid.rgb, [239, 66, 68]);
+
+  const custom = resolveCursorThemeSpec('#112233');
+  assert.equal(custom.isOne, false);
+  assert.deepEqual(custom.rgb, [17, 34, 51]);
+});
+
+test('buildCursorOverlayScript defaults to `one` gradient (no --theme)', async () => {
+  const { buildCursorOverlayScript, DEFAULT_THEME } = await import('../cursor/overlay.js');
+  assert.equal(DEFAULT_THEME, 'one');
+  const script = buildCursorOverlayScript({ x: 100, y: 100, visible: true, mode: 'idle' });
+  // `one` gradient defs present
+  for (const hex of ['#7990f9', '#8981f6', '#f18798']) {
+    assert.ok(script.includes(hex), `script should contain gradient stop ${hex}`);
+  }
+  assert.ok(script.includes('url(#cbh-one-grad)'), 'script should use gradient fill');
+  assert.ok(script.includes('137, 129, 246'), 'script should contain violet-coral glow rgba');
+  assert.ok(script.includes('241, 135, 152'), 'script should contain coral glow rgba');
+});
+
+test('buildCursorOverlayScript solid themes still use rgb(var(--cbh-rgb)) fills', async () => {
+  const { buildCursorOverlayScript } = await import('../cursor/overlay.js');
+  const script = buildCursorOverlayScript({ x: 100, y: 100, visible: true, mode: 'idle' }, 'deep-emerald');
+  assert.ok(script.includes('--cbh-rgb'), 'solid script should define --cbh-rgb');
+  assert.ok(script.includes('17, 182, 126'), 'solid script should carry deep-emerald RGB');
+  // Gradient defs are always emitted (harmless when unused) but fills must be solid.
+  assert.ok(script.includes('rgb(var(--cbh-rgb))'), 'solid script should use rgb fills');
 });
 
 test('DaemonClient setTheme / getTheme round-trip', async () => {

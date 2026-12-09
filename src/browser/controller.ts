@@ -178,7 +178,7 @@ export class HumanBrowserController {
     mode: 'idle',
   };
 
-  private theme: CursorTheme = 'glacial-cyan';
+  private theme: CursorTheme = 'one';
 
   private lastSnapshot: SnapshotElement[] = [];
   private lastSnapshotText = '';
@@ -219,17 +219,20 @@ export class HumanBrowserController {
     return { mode: this.inputMode, headless: this.headless };
   }
 
-  /** Updates the cursor theme at runtime (built-in name or #rrggbb hex). */
+  /** Updates the cursor theme at runtime ('one', built-in name, or #rrggbb hex). */
   setTheme(theme: CursorTheme): { theme: CursorTheme } {
     this.theme = theme;
-    // Inject theme into all active frames
+    // Inject theme into all active frames.
+    // `one` must reach the page as the literal name so the gradient defs apply;
+    // solid names/#hex are resolved to "r, g, b" for the CSS custom property.
     const cdp = this.requireCdp();
     const sessions = [...this.configuredSessions, ...this.configuredIframeSessions];
+    const themeArg = theme === 'one' ? 'one' : resolveThemeRgbString(theme);
     for (const sessionId of sessions) {
       try {
         cdp.send(
           'Runtime.evaluate',
-          { expression: `window.__cbhCursor && window.__cbhCursor.setTheme("${resolveThemeRgbString(theme)}")` },
+          { expression: `window.__cbhCursor && window.__cbhCursor.setTheme("${themeArg.replace(/"/g, '')}")` },
           sessionId
         ).catch(() => {});
       } catch {}
@@ -255,7 +258,7 @@ export class HumanBrowserController {
     this.autoDialog = options.autoDialog !== false;
     this.securityPolicy = options.securityPolicy ?? {};
     this.userDataDir = options.userDataDir;
-    this.theme = options.theme ?? 'glacial-cyan';
+    this.theme = options.theme ?? 'one';
 
     let wsEndpoint: string;
     if (options.cdpPort || options.autoConnect) {
