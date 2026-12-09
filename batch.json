@@ -1,5 +1,0 @@
-[
-  { "action": "open", "args": { "url": "https://books.toscrape.com" } },
-  { "action": "click", "args": { "target": "Mystery" } },
-  { "action": "read" }
-]
