@@ -170,24 +170,40 @@ export function buildCursorOverlayScript(initialState: CursorState, theme: strin
         height: 30px;
         transform-origin: 3px 3px;
         transition: transform 70ms cubic-bezier(0.22, 1, 0.36, 1), filter 120ms ease;
-        /* Clean cursor: subtle dark drop-shadow only, NO neon halo */
-        filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.65));
+        /* Solid cursor: soft ambient glow + subtle ground shadow, no outline, no dark center */
+        filter: drop-shadow(0 0 8px rgba(var(--cbh-rgb), 0.45)) drop-shadow(0 2px 6px rgba(0, 0, 0, 0.35));
       }
-      .cbh-cursor-wrap .cbh-arrow path:first-child {
-        stroke: rgb(var(--cbh-rgb));
-        stroke-width: 2;
-        fill: #0f172a;
-      }
-      .cbh-cursor-wrap .cbh-arrow path:last-child {
-        fill: #1e293b;
+      .cbh-cursor-wrap .cbh-arrow path {
+        stroke: none;
+        fill: rgb(var(--cbh-rgb));
       }
       .cbh-cursor-wrap.pressed .cbh-arrow {
         transform: scale(0.84);
-        filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.8));
+        filter: drop-shadow(0 0 10px rgba(var(--cbh-rgb), 0.6)) drop-shadow(0 1px 4px rgba(0, 0, 0, 0.4));
       }
       .cbh-cursor-wrap.typing .cbh-arrow,
       .cbh-cursor-wrap.dragging .cbh-arrow {
-        filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.65));
+        filter: drop-shadow(0 0 8px rgba(var(--cbh-rgb), 0.45)) drop-shadow(0 2px 6px rgba(0, 0, 0, 0.35));
+      }
+      /* ONE gumdrop dome mascot buddy next to cursor tail */
+      .cbh-mascot {
+        position: absolute;
+        left: 20px;
+        top: 24px;
+        width: 19px;
+        height: 15px;
+        pointer-events: none;
+        filter: drop-shadow(0 0 6px rgba(var(--cbh-rgb), 0.6)) drop-shadow(0 2px 4px rgba(0, 0, 0, 0.35));
+      }
+      .cbh-cursor-wrap.pressed .cbh-mascot {
+        transform: scale(0.88);
+      }
+      .cbh-mascot path {
+        stroke: none;
+        fill: rgb(var(--cbh-rgb));
+      }
+      .cbh-mascot rect {
+        fill: #0b0d12;
       }
       .cbh-badge {
         position: absolute;
@@ -364,19 +380,21 @@ export function buildCursorOverlayScript(initialState: CursorState, theme: strin
     pointerEl.className = 'cbh-cursor-wrap';
 
     // Arrow tip sits at (2, 2) inside viewBox so translate3d(x - 2, y - 2, 0) aligns tip precisely
+    // Single solid-filled path for the cursor arrow, plus ONE gumdrop dome mascot buddy
     pointerEl.innerHTML = \`
       <svg class="cbh-arrow" viewBox="0 0 26 30" fill="none" xmlns="http://www.w3.org/2000/svg">
         <path
           d="M2.5 2.5L2.5 23.5L7.9 18.4L12.1 26.8L15.4 25.1L11.3 16.8L18.8 16.8L2.5 2.5Z"
-          fill="#0f172a"
-          stroke="rgb(var(--cbh-rgb))"
-          stroke-width="2"
-          stroke-linejoin="round"
+          fill="rgb(var(--cbh-rgb))"
         />
+      </svg>
+      <svg class="cbh-mascot" viewBox="0 0 32 26" fill="none" xmlns="http://www.w3.org/2000/svg">
         <path
-          d="M4.2 5.4L4.2 20.1L8.1 16.4L12.2 24.4L13.6 23.7L9.5 15.6L15.3 15.6L4.2 5.4Z"
-          fill="#1e293b"
+          d="M 16 2 C 24.5 2 30 10.5 30 18 C 30 23.2 26 24.5 16 24.5 C 6 24.5 2 23.2 2 18 C 2 10.5 7.5 2 16 2 Z"
+          fill="rgb(var(--cbh-rgb))"
         />
+        <rect x="10.2" y="10.5" width="3.1" height="4.8" rx="1.55" fill="#0b0d12" />
+        <rect x="18.7" y="10.5" width="3.1" height="4.8" rx="1.55" fill="#0b0d12" />
       </svg>
     \`;
 
