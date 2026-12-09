@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "goal": "Open https://en.wikipedia.org and complete this full 7-article deep research trail in order, scrolling and reading each page carefully:\n\n1. Search for Transformer (deep learning), read the introduction, then scroll down to read the core architecture summary (self-attention, encoder-decoder).\n2. Scroll to find and click the link to Attention Is All You Need, read the publication year, conference/venue, and key authors, then scroll down slightly to read its impact.\n3. Go back to the previous page, then search for or open Large language model. Scroll down and read 3 major milestones in LLM history and how scaling works.\n4. Click the link to (or search for) Generative pre-trained transformer. Scroll down and read the evolution from GPT-1 through modern GPT models.\n5. Search for Reinforcement learning from human feedback. Scroll down and read the main stages of how RLHF trains and aligns models.\n6. Search for AlphaGo. Scroll down and read the key facts about the 2016 match against Lee Sedol and how AlphaGo combined neural networks with tree search.\n7. Search for Turing test. Scroll down and read Alan Turing's 1950 paper title and the original imitation game concept.\n\nReturn a complete, well-structured combined research report covering all 7 topics with specific dates, names, and technical highlights from every article.",
+  "createdAt": "2026-12-09T07:09:01.832Z",
+  "steps": [
+    {
+      "tool": "browser_search",
+      "args": {
+        "query": "Transformer deep learning",
+        "url": "https://en.wikipedia.org"
+      },
+      "recordedUrl": "about:blank"
+    },
+    {
+      "tool": "browser_click",
+      "args": {
+        "target": "@e22"
+      },
+      "targetHint": {
+        "ref": "@e22",
+        "role": "link",
+        "name": "Transformer (deep learning)"
+      },
+      "recordedUrl": "https://en.wikipedia.org/w/index.php?search=Transformer+deep+learning&title=Special:Search&ns0=1"
+    },
+    {
+      "tool": "browser_click",
+      "args": {
+        "target": "@e58"
+      },
+      "targetHint": {
+        "ref": "@e58",
+        "role": "link",
+        "name": "Attention Is All You Need"
+      },
+      "recordedUrl": "https://en.wikipedia.org/wiki/Transformer_(deep_learning)"
+    },
+    {
+      "tool": "browser_search",
+      "args": {
+        "query": "Large language model",
+        "url": "https://en.wikipedia.org"
+      },
+      "recordedUrl": "https://en.wikipedia.org/wiki/Attention_Is_All_You_Need"
+    },
+    {
+      "tool": "browser_click",
+      "args": {
+        "target": "@e118"
+      },
+      "targetHint": {
+        "ref": "@e118",
+        "role": "link",
+        "name": "Generative pre-trained transformer"
+      },
+      "recordedUrl": "https://en.wikipedia.org/wiki/Large_language_model"
+    },
+    {
+      "tool": "browser_search",
+      "args": {
+        "query": "Reinforcement learning from human feedback",
+        "url": "https://en.wikipedia.org"
+      },
+      "recordedUrl": "https://en.wikipedia.org/wiki/Generative_pre-trained_transformer"
+    },
+    {
+      "tool": "browser_search",
+      "args": {
+        "url": "https://en.wikipedia.org",
+        "query": "AlphaGo"
+      },
+      "recordedUrl": "https://en.wikipedia.org/wiki/Reinforcement_learning_from_human_feedback"
+    },
+    {
+      "tool": "browser_search",
+      "args": {
+        "query": "Turing test",
+        "url": "https://en.wikipedia.org"
+      },
+      "recordedUrl": "https://en.wikipedia.org/wiki/AlphaGo"
+    }
+  ]
+}

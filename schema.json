@@ -1,0 +1,19 @@
+{
+  "type": "object",
+  "required": ["siteTitle", "books"],
+  "properties": {
+    "siteTitle": { "type": "string" },
+    "books": {
+      "type": "array",
+      "minItems": 3,
+      "items": {
+        "type": "object",
+        "required": ["title", "price"],
+        "properties": {
+          "title": { "type": "string" },
+          "price": { "type": "string" }
+        }
+      }
+    }
+  }
+}

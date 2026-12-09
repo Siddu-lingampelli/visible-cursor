@@ -1,0 +1,50 @@
+{
+  "type": "object",
+  "required": ["books", "quotes", "authorBio", "wikiFact"],
+  "properties": {
+    "books": {
+      "type": "array",
+      "minItems": 6,
+      "items": {
+        "type": "object",
+        "required": ["category", "title", "price", "stock", "upc"],
+        "properties": {
+          "category": { "type": "string" },
+          "title": { "type": "string" },
+          "price": { "type": "string" },
+          "stock": { "type": "string" },
+          "upc": { "type": "string" }
+        }
+      }
+    },
+    "quotes": {
+      "type": "array",
+      "minItems": 3,
+      "items": {
+        "type": "object",
+        "required": ["text", "author"],
+        "properties": {
+          "text": { "type": "string" },
+          "author": { "type": "string" }
+        }
+      }
+    },
+    "authorBio": {
+      "type": "object",
+      "required": ["name", "born", "summary"],
+      "properties": {
+        "name": { "type": "string" },
+        "born": { "type": "string" },
+        "summary": { "type": "string" }
+      }
+    },
+    "wikiFact": {
+      "type": "object",
+      "required": ["topic", "summary"],
+      "properties": {
+        "topic": { "type": "string" },
+        "summary": { "type": "string" }
+      }
+    }
+  }
+}
