@@ -130,10 +130,10 @@ export function buildCursorOverlayScript(initialState: CursorState, theme: strin
   const themeRgbString = `${r}, ${g}, ${b}`;
   /**
    * Serialize the theme for the in-page `setTheme` live switch.
-   * The overlay resolves the name itself (ONE gradient + border blends are in-page
-   * concern), so pass the resolved name, falling back through the representative RGB.
+   * `one` goes as the literal name (gradient needs it); solid themes go as the
+   * resolved "r, g, b" string — the in-page overlay does not carry the name table.
    */
-  const themeArgString = spec.isOne ? 'one' : spec.name;
+  const themeArgString = spec.isOne ? 'one' : themeRgbString;
 
   return `(() => {
   const HOST_ID = ${JSON.stringify(CURSOR_HOST_ID)};
@@ -705,12 +705,10 @@ export function buildCursorOverlayScript(initialState: CursorState, theme: strin
         applyTheme();
         return;
       }
-      // Unknown name: ignore (keep current).
-      // Forgiving fallback: treat as solid default one only when explicitly 'one'.
-      themeName = trimmed;
-      themeSpec = { name: trimmed, rgb: '121, 144, 249', isOne: false };
-      state.themeRgb = themeSpec.rgb;
-      applyTheme();
+      // Unknown or named-solid string: KEEP the current color.
+      // Re-injection may pass a theme name (e.g. sage-green) that this page
+      // context cannot resolve; flipping to the one-blue here is the bug.
+      // Server-side callers send an r,g,b string for solids (handled above).
     },
     getTheme() {
       return { theme: themeName, rgb: themeSpec.rgb, isOne: isOneTheme() };
