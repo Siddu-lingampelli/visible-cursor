@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
@@ -40,12 +41,56 @@ function sendJson(res: http.ServerResponse, status: number, body: DaemonResponse
   res.end(JSON.stringify(body));
 }
 
+/** Max request body accepted by the local daemon (5 MB). */
+export const MAX_DAEMON_BODY_BYTES = 5 * 1024 * 1024;
+
 async function readBody(req: http.IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of req) {
+    total += chunk.length;
+    if (total > MAX_DAEMON_BODY_BYTES) {
+      const err = new Error('Request body exceeds the 5 MB daemon limit.') as Error & { status?: number };
+      err.status = 413;
+      req.destroy();
+      throw err;
+    }
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
   }
   return Buffer.concat(chunks).toString('utf8');
+}
+
+function timingSafeBearerMatches(header: string | undefined, token: string): boolean {
+  if (!header || !token) return false;
+  const expected = `Bearer ${token}`;
+  const a = Buffer.from(header, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * Local-daemon request gate (defense in depth, all on 127.0.0.1):
+ *  - Origin must be absent — browsers always send Origin on fetch/XHR, the CLI/MCP client never does.
+ *  - Host must be 127.0.0.1/localhost — blocks DNS-rebinding hosts.
+ *  - Authorization must be `Bearer <per-boot token>` (constant-time compare).
+ * Returns an error string when rejected, or null when the request may proceed.
+ */
+export function checkDaemonRequestAuth(
+  headers: http.IncomingHttpHeaders,
+  token: string
+): string | null {
+  if (headers.origin !== undefined) {
+    return 'Request rejected: cross-origin requests (Origin header present) are not allowed.';
+  }
+  const host = String(headers.host ?? '').toLowerCase();
+  if (!host.startsWith('127.0.0.1:') && !host.startsWith('localhost:')) {
+    return 'Request rejected: Host header must be 127.0.0.1 or localhost.';
+  }
+  const auth = headers.authorization;
+  if (typeof auth !== 'string' || !timingSafeBearerMatches(auth, token)) {
+    return 'Request rejected: missing or invalid daemon bearer token.';
+  }
+  return null;
 }
 
 export async function dispatchControllerAction(
@@ -420,6 +465,11 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
     blockedDomains: splitCsv(flags['blocked-domains'] ?? process.env.CURSOR_BROWSER_BLOCKED_DOMAINS),
     confirmActions: splitCsv(flags['confirm-actions'] ?? process.env.CURSOR_BROWSER_CONFIRM_ACTIONS),
     guardDestructive: Boolean(flags['guard-destructive']),
+    allowedSchemes: splitCsv(flags['allowed-schemes'] ?? process.env.CBH_ALLOWED_SCHEMES),
+    uploadAllowedDir:
+      (typeof flags['allowed-dir'] === 'string' ? flags['allowed-dir'] : undefined) ??
+      process.env.CBH_ALLOWED_DIR ??
+      undefined,
   };
 
   const controller = new HumanBrowserController();
@@ -474,8 +524,17 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
     }
   };
 
+  // Per-boot bearer token: zero-config for the CLI/MCP client (read from the session
+  // file), but blocks other local processes and any webpage-driven fetch to 127.0.0.1.
+  const daemonToken = crypto.randomBytes(32).toString('hex');
+
   const server = http.createServer(async (req, res) => {
     resetIdleTimer();
+    const authError = checkDaemonRequestAuth(req.headers, daemonToken);
+    if (authError) {
+      sendJson(res, 403, { ok: false, error: authError });
+      return;
+    }
     const url = req.url ?? '/';
 
     if (req.method === 'GET' && url === '/health') {
@@ -512,8 +571,9 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
 
         sendJson(res, 200, { ok: true, data: result });
       } catch (err) {
+        const status = (err as { status?: number }).status;
         const message = err instanceof Error ? err.message : String(err);
-        sendJson(res, 400, { ok: false, error: message });
+        sendJson(res, status === 413 ? 413 : 400, { ok: false, error: message });
       }
       return;
     }
@@ -536,6 +596,7 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
     session,
     daemonPid: process.pid,
     daemonPort: addr.port,
+    token: daemonToken,
     cdpPort: launchInfo.cdpPort,
     chromePid: launchInfo.chromePid,
     chromePath: launchInfo.chromePath,

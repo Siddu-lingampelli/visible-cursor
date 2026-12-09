@@ -11,10 +11,37 @@ export interface McpServerConfig {
   mcpMode?: McpMode;
   /** When true (or CURSOR_BROWSER_MCP_FULL=1), registers all individual granular browser_* tools. */
   fullTools?: boolean;
+  /**
+   * Allow the `eval` action through browser_exec/browser_batch. Defaults to false
+   * (also enable with CBH_ALLOW_EVAL=1). `confirm`/`deny` are always blocked via MCP —
+   * a prompt-injected page must never let an agent self-approve its own gated actions;
+   * approve them from the CLI instead.
+   */
+  allowEval?: boolean;
 }
 
 function textResult(text: string) {
   return { content: [{ type: 'text' as const, text }] };
+}
+
+/** Actions that must never be reachable through MCP by default (arbitrary JS / self-approval). */
+export const MCP_BLOCKED_ACTIONS = new Set(['eval', 'confirm', 'deny']);
+
+/** True when `action` may be dispatched through browser_exec/browser_batch under `config`. */
+export function isMcpActionAllowed(action: string, config: Pick<McpServerConfig, 'allowEval'> = {}): boolean {
+  if (action === 'confirm' || action === 'deny') return false;
+  if (action === 'eval') {
+    return Boolean(config.allowEval) || process.env.CBH_ALLOW_EVAL === '1';
+  }
+  return true;
+}
+
+/** Error text returned when a blocked action is attempted via MCP. */
+export function mcpBlockedActionMessage(action: string): string {
+  if (action === 'eval') {
+    return 'Blocked: the `eval` action is disabled in MCP by default (arbitrary JavaScript execution). Set CBH_ALLOW_EVAL=1 (or allowEval) to enable it for trusted local use.';
+  }
+  return `Blocked: the \`${action}\` action cannot be executed via MCP — destructive-action approvals must come from the human via the CLI (\`cursor-browser ${action} <id>\`), never self-approved by an agent.`;
 }
 
 /** Creates and configures the MCP server instance according to `mcpMode` (`compact` | `single` | `full`). */
@@ -67,7 +94,7 @@ export function createMcpServer(config: McpServerConfig = {}): {
         '  screenshot {annotate?,fullPage?,filePath?} | diffSnapshot | diffUrl {url1,url2} | recordStart/recordStop',
         '  back | forward | reload | tabs | tabNew {url?} | tabSwitch/tabClose {target} | dialog {op,promptText?}',
         '  setViewport {width,height,mobile?} | setGeo {latitude,longitude} | setTimezone {timezoneId} | setMedia {colorScheme}',
-        '  networkRoute/networkUnroute/networkBlock/networkBody/network | cookies | storage | stateSave/stateLoad | console | errors | confirm/deny {id} | close',
+        '  networkRoute/networkUnroute/networkBlock/networkBody/network | cookies | storage | stateSave/stateLoad | console | errors | close',
       ].join('\n'),
       inputSchema: {
         action: z.string().describe('Action name (e.g. open, snapshot, search, click, type, find, waitForHuman, close)'),
@@ -76,6 +103,9 @@ export function createMcpServer(config: McpServerConfig = {}): {
       },
     },
     async ({ action, params, session }: { action: string; params?: Record<string, unknown>; session?: string }) => {
+      if (!isMcpActionAllowed(action, config)) {
+        return textResult(mcpBlockedActionMessage(action));
+      }
       const client = getClient(session);
       const args = params ?? {};
 
@@ -148,6 +178,12 @@ export function createMcpServer(config: McpServerConfig = {}): {
       stopOnError?: boolean;
       session?: string;
     }) => {
+      // Block unsafe steps up front so no partial batch runs before the refusal.
+      for (const step of steps) {
+        if (step && typeof step.action === 'string' && !isMcpActionAllowed(step.action, config)) {
+          return textResult(mcpBlockedActionMessage(step.action));
+        }
+      }
       const res = await getClient(session).call(
         'batch',
         { steps, stopOnError: stopOnError !== false },
@@ -892,13 +928,13 @@ export function createMcpServer(config: McpServerConfig = {}): {
       },
     },
     async ({ action, id, session }) => {
+      // Listing pending approvals is safe/read-only; approving or denying is a human decision
+      // and must never be self-approved by an agent via MCP.
+      if (action === 'confirm' || action === 'deny') {
+        return textResult(mcpBlockedActionMessage(action));
+      }
       const client = getClient(session);
-      const res =
-        action === 'list'
-          ? await client.call('pendingConfirms', {}, config.daemonOptions)
-          : action === 'confirm'
-            ? await client.call('confirm', { id }, config.daemonOptions)
-            : await client.call('deny', { id }, config.daemonOptions);
+      const res = await client.call('pendingConfirms', {}, config.daemonOptions);
       return textResult(JSON.stringify(res));
     }
   );

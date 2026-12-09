@@ -11,6 +11,7 @@ import {
 } from '../agent/replay.js';
 import { parseStructuredOutput, validateJsonSchema } from '../agent/schema.js';
 import {
+  assertUploadPathAllowed,
   checkUrlSecurity,
   decryptVaultData,
   encryptVaultData,
@@ -23,7 +24,8 @@ import {
   matchSnapshotElement,
 } from '../browser/snapshot.js';
 import { parseCli } from '../cli.js';
-import { createMcpServer } from '../mcp/server.js';
+import { checkDaemonRequestAuth } from '../daemon/server.js';
+import { createMcpServer, isMcpActionAllowed } from '../mcp/server.js';
 import {
   computeFittsDurationMs,
   createPrng,
@@ -383,4 +385,106 @@ test('parseCli and createMcpServer support dual mode, compact MCP, and flow flag
   assert.ok(full.tools.includes('browser_batch'));
   assert.ok(full.tools.includes('browser_wait_for_human'));
   assert.equal(new Set(full.tools).size, full.tools.length);
+});
+
+test('daemon request gate rejects Origin/wrong-token/rebinding hosts and accepts valid bearer', () => {
+  const token = 'a'.repeat(64);
+  const okHeaders = { host: '127.0.0.1:43210', authorization: `Bearer ${token}` } as Record<string, string>;
+  assert.equal(checkDaemonRequestAuth(okHeaders, token), null);
+  assert.equal(
+    checkDaemonRequestAuth({ ...okHeaders, host: 'localhost:43210' }, token),
+    null
+  );
+
+  // Missing token
+  assert.match(checkDaemonRequestAuth({ host: '127.0.0.1:43210' }, token) ?? '', /bearer token/);
+  // Wrong token (constant-time path, same length)
+  assert.match(
+    checkDaemonRequestAuth({ host: '127.0.0.1:43210', authorization: `Bearer ${'b'.repeat(64)}` }, token) ?? '',
+    /bearer token/
+  );
+  // Cross-origin browser request (Origin present) — rejected even with a valid token
+  assert.match(
+    checkDaemonRequestAuth({ ...okHeaders, origin: 'https://evil.example.com' }, token) ?? '',
+    /cross-origin/
+  );
+  // DNS rebinding: public Host name routed to 127.0.0.1
+  assert.match(
+    checkDaemonRequestAuth({ host: 'rebind.attacker.com:43210', authorization: `Bearer ${token}` }, token) ?? '',
+    /Host header/
+  );
+});
+
+test('MCP browser_exec/browser_batch block eval and confirm/deny by default', () => {
+  assert.equal(isMcpActionAllowed('eval'), false);
+  assert.equal(isMcpActionAllowed('confirm'), false);
+  assert.equal(isMcpActionAllowed('deny'), false);
+  assert.equal(isMcpActionAllowed('open'), true);
+  assert.equal(isMcpActionAllowed('click'), true);
+  // Explicit opt-in opens eval only; confirm/deny stay blocked regardless.
+  assert.equal(isMcpActionAllowed('eval', { allowEval: true }), true);
+  assert.equal(isMcpActionAllowed('confirm', { allowEval: true }), false);
+  const prevEnv = process.env.CBH_ALLOW_EVAL;
+  try {
+    process.env.CBH_ALLOW_EVAL = '1';
+    assert.equal(isMcpActionAllowed('eval'), true);
+    assert.equal(isMcpActionAllowed('deny'), false);
+  } finally {
+    if (prevEnv === undefined) delete process.env.CBH_ALLOW_EVAL;
+    else process.env.CBH_ALLOW_EVAL = prevEnv;
+  }
+});
+
+test('checkUrlSecurity blocks dangerous schemes by default and allows opt-in schemes', () => {
+  assert.equal(checkUrlSecurity('file:///C:/Windows/win.ini', {}).allowed, false);
+  assert.equal(checkUrlSecurity('javascript:alert(1)', {}).allowed, false);
+  assert.equal(checkUrlSecurity('data:text/html,<h1>x</h1>', {}).allowed, false);
+  assert.equal(checkUrlSecurity('chrome://settings', {}).allowed, false);
+  assert.equal(checkUrlSecurity('https://example.com/', {}).allowed, true);
+  assert.equal(checkUrlSecurity('http://127.0.0.1:9222/', {}).allowed, true);
+  assert.equal(checkUrlSecurity('about:blank', {}).allowed, true);
+  // Operator can explicitly permit a scheme (also exercises colon-less normalization).
+  assert.equal(checkUrlSecurity('file:///tmp/x.html', { allowedSchemes: ['http:', 'https:', 'file:'] }).allowed, true);
+  assert.equal(checkUrlSecurity('file:///tmp/x.html', { allowedSchemes: ['http', 'https'] }).allowed, false);
+});
+
+test('upload path restriction realpath-checks against the allowed directory', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cbh-upload-'));
+  try {
+    const allowedDir = path.join(root, 'allowed');
+    const outsideDir = path.join(root, 'outside');
+    fs.mkdirSync(allowedDir);
+    fs.mkdirSync(outsideDir);
+    const inside = path.join(allowedDir, 'ok.txt');
+    const outside = path.join(outsideDir, 'secret.txt');
+    fs.writeFileSync(inside, 'ok');
+    fs.writeFileSync(outside, 'secret');
+
+    // Inside the allowed dir: accepted (and realpath-resolved).
+    assert.equal(assertUploadPathAllowed(inside, allowedDir), fs.realpathSync(inside));
+    // Outside: rejected.
+    assert.throws(() => assertUploadPathAllowed(outside, allowedDir), /outside the allowed upload directory/);
+    // ../ traversal out of the allowed dir: rejected after resolution.
+    assert.throws(
+      () => assertUploadPathAllowed(path.join(allowedDir, '..', 'outside', 'secret.txt'), allowedDir),
+      /outside the allowed upload directory/
+    );
+    // Symlink inside the allowed dir pointing outside: rejected via realpath.
+    const link = path.join(allowedDir, 'link.txt');
+    try {
+      fs.symlinkSync(outside, link);
+      assert.throws(() => assertUploadPathAllowed(link, allowedDir), /outside the allowed upload directory/);
+    } catch (err) {
+      // Symlinks may be restricted on some Windows setups; only tolerate EPERM-style failures.
+      if ((err as NodeJS.ErrnoException).code !== 'EPERM' && (err as NodeJS.ErrnoException).code !== 'ENOSYS') {
+        throw err;
+      }
+    }
+    // No restriction configured: any existing file passes (zero-friction default).
+    assert.equal(assertUploadPathAllowed(outside), fs.realpathSync(outside));
+    // Missing file: clear error.
+    assert.throws(() => assertUploadPathAllowed(path.join(allowedDir, 'nope.txt')), /not found/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

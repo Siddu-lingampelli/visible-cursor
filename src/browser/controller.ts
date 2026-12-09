@@ -43,6 +43,7 @@ import type {
 import { fetchNetworkResponseBody, NetworkInterceptor } from './network.js';
 import { ScreencastRecorder } from './recording.js';
 import {
+  assertUploadPathAllowed,
   checkUrlSecurity,
   deleteVaultEntry,
   listVaultEntries,
@@ -1952,13 +1953,12 @@ export class HumanBrowserController {
     if (filePaths.length === 0) {
       throw new Error('At least one file path is required for upload.');
     }
-    const resolvedFiles = filePaths.map((f) => {
-      const abs = path.resolve(f);
-      if (!fs.existsSync(abs)) {
-        throw new Error(`Upload file not found: ${abs}`);
-      }
-      return abs;
-    });
+    // Realpath-resolve every file (defeats symlink escapes) and, when configured via
+    // --allowed-dir / CBH_ALLOWED_DIR / securityPolicy.uploadAllowedDir, require each
+    // file to live inside that directory so uploads cannot exfiltrate .env/.ssh/etc.
+    const allowedDir =
+      this.securityPolicy.uploadAllowedDir ?? process.env.CBH_ALLOWED_DIR ?? undefined;
+    const resolvedFiles = filePaths.map((f) => assertUploadPathAllowed(f, allowedDir));
 
     const target = this.ensureActiveTarget();
     await this.ensureSessionReady(target.sessionId);

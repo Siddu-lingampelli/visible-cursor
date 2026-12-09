@@ -45,6 +45,8 @@ const VALUE_FLAGS = new Set([
   'proxy-bypass',
   'allowed-domains',
   'blocked-domains',
+  'allowed-schemes',
+  'allowed-dir',
   'confirm-actions',
   'encrypt',
   'vault-key',
@@ -200,6 +202,8 @@ Global Options:
   --proxy <url>                 Launch Chrome behind HTTP/SOCKS proxy server
   --allowed-domains <csv>       Restrict navigation to matching domains (supports *.domain)
   --blocked-domains <csv>       Block navigation to matching domains
+  --allowed-schemes <csv>       Allowed URL schemes (default: http,https; e.g. http,https,file)
+  --allowed-dir <dir>           Restrict upload to files inside this directory (realpath-checked)
   --guard-destructive           Require 'confirm <id>' before destructive clicks (Delete, Pay, etc.)
   --confirm-actions <csv>       Custom destructive action keywords requiring confirmation
   --chrome-path <path>          Custom Chrome/Chromium executable path
@@ -223,6 +227,8 @@ function getDaemonOptions(flags: Record<string, string | boolean>): EnsureDaemon
     blockedDomains: typeof flags['blocked-domains'] === 'string' ? flags['blocked-domains'] : undefined,
     guardDestructive: Boolean(flags['guard-destructive']),
     confirmActions: typeof flags['confirm-actions'] === 'string' ? flags['confirm-actions'] : undefined,
+    allowedSchemes: typeof flags['allowed-schemes'] === 'string' ? flags['allowed-schemes'] : undefined,
+    allowedDir: typeof flags['allowed-dir'] === 'string' ? flags['allowed-dir'] : undefined,
     width: typeof flags.width === 'string' ? Number(flags.width) : undefined,
     height: typeof flags.height === 'string' ? Number(flags.height) : undefined,
     speed: typeof flags.speed === 'string' ? Number(flags.speed) : undefined,

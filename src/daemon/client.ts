@@ -18,6 +18,8 @@ export interface EnsureDaemonOptions {
   blockedDomains?: string;
   guardDestructive?: boolean;
   confirmActions?: string;
+  allowedSchemes?: string;
+  allowedDir?: string;
   width?: number;
   height?: number;
   speed?: number;
@@ -35,10 +37,11 @@ function readMetadata(session: string): SessionMetadata | null {
   }
 }
 
-async function checkHealth(port: number, retries = 2): Promise<boolean> {
+async function checkHealth(port: number, retries = 2, token?: string): Promise<boolean> {
   for (let i = 0; i <= retries; i++) {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/health`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         signal: AbortSignal.timeout(1500),
       });
       if (res.ok) {
@@ -84,7 +87,7 @@ export class DaemonClient {
 
   async ensureStarted(options: EnsureDaemonOptions = {}): Promise<SessionMetadata> {
     const existing = readMetadata(this.session);
-    if (existing && (await checkHealth(existing.daemonPort, 2))) {
+    if (existing && (await checkHealth(existing.daemonPort, 2, existing.token))) {
       return existing;
     }
 
@@ -118,6 +121,8 @@ export class DaemonClient {
     if (options.blockedDomains) args.push('--blocked-domains', options.blockedDomains);
     if (options.guardDestructive) args.push('--guard-destructive');
     if (options.confirmActions) args.push('--confirm-actions', options.confirmActions);
+    if (options.allowedSchemes) args.push('--allowed-schemes', options.allowedSchemes);
+    if (options.allowedDir) args.push('--allowed-dir', options.allowedDir);
     if (options.width) args.push('--width', String(options.width));
     if (options.height) args.push('--height', String(options.height));
     if (options.speed) args.push('--speed', String(options.speed));
@@ -135,7 +140,7 @@ export class DaemonClient {
     const deadline = Date.now() + 20_000;
     while (Date.now() < deadline) {
       const meta = readMetadata(this.session);
-      if (meta && (await checkHealth(meta.daemonPort))) {
+      if (meta && (await checkHealth(meta.daemonPort, 2, meta.token))) {
         return meta;
       }
       await new Promise((r) => setTimeout(r, 140));
@@ -154,7 +159,10 @@ export class DaemonClient {
     const meta = await this.ensureStarted(startOptions);
     const res = await fetch(`http://127.0.0.1:${meta.daemonPort}/action`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(meta.token ? { Authorization: `Bearer ${meta.token}` } : {}),
+      },
       body: JSON.stringify({ action, args }),
     });
     const body = (await res.json()) as DaemonResponse<T>;
@@ -167,21 +175,24 @@ export class DaemonClient {
   async closeIfRunning(): Promise<boolean> {
     const existing = readMetadata(this.session);
     if (!existing) return false;
-    if (!(await checkHealth(existing.daemonPort))) {
+    if (!(await checkHealth(existing.daemonPort, 2, existing.token))) {
       const file = getSessionFilePath(this.session);
       if (fs.existsSync(file)) fs.unlinkSync(file);
       return false;
     }
     await fetch(`http://127.0.0.1:${existing.daemonPort}/action`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(existing.token ? { Authorization: `Bearer ${existing.token}` } : {}),
+      },
       body: JSON.stringify({ action: 'close', args: {} }),
     }).catch(() => {});
 
     const file = getSessionFilePath(this.session);
     const deadline = Date.now() + 4000;
     while (Date.now() < deadline) {
-      if (!fs.existsSync(file) && !(await checkHealth(existing.daemonPort))) {
+      if (!fs.existsSync(file) && !(await checkHealth(existing.daemonPort, 0, existing.token))) {
         break;
       }
       await new Promise((r) => setTimeout(r, 100));
@@ -199,7 +210,7 @@ export async function listActiveSessions(): Promise<SessionMetadata[]> {
     const full = path.join(dir, file);
     try {
       const meta = JSON.parse(fs.readFileSync(full, 'utf8')) as SessionMetadata;
-      if (await checkHealth(meta.daemonPort)) {
+      if (await checkHealth(meta.daemonPort, 2, meta.token)) {
         active.push(meta);
       } else {
         fs.unlinkSync(full);

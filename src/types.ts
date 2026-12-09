@@ -165,6 +165,13 @@ export interface SecurityPolicy {
   blockedDomains?: string[];
   confirmActions?: string[];
   guardDestructive?: boolean;
+  /**
+   * URL schemes allowed for navigation, e.g. ['http:', 'https:']. Defaults to http/https
+   * (+ about:blank) when unset; javascript:/file:/chrome:/data: are blocked by default.
+   */
+  allowedSchemes?: string[];
+  /** Directory that `upload` is restricted to (realpath-resolved). Unset = unrestricted. */
+  uploadAllowedDir?: string;
 }
 
 /** Pending destructive action awaiting user confirmation (`confirm <id>` / `deny <id>`). */
@@ -254,6 +261,8 @@ export interface SessionMetadata {
   session: string;
   daemonPid: number;
   daemonPort: number;
+  /** Per-daemon bearer token (64 hex chars) authenticating local CLI/MCP clients. */
+  token?: string;
   cdpPort: number;
   chromePid: number | null;
   chromePath: string;

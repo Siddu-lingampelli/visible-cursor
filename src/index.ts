@@ -11,11 +11,13 @@ export {
 export { NetworkInterceptor, fetchNetworkResponseBody } from './browser/network.js';
 export { ScreencastRecorder } from './browser/recording.js';
 export {
+  assertUploadPathAllowed,
   checkUrlSecurity,
   decryptVaultData,
   deleteVaultEntry,
   encryptVaultData,
   isEncryptedEnvelope,
+  isUrlSchemeAllowed,
   listVaultEntries,
   loadVaultEntry,
   matchDestructiveAction,

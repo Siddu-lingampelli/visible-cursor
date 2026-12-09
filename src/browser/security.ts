@@ -32,13 +32,23 @@ function matchDomainPattern(hostname: string, pattern: string): boolean {
   return cleanHost === cleanPat;
 }
 
-/** Checks whether navigating to `url` is permitted by the configured domain allowlist/blocklist. */
+const DEFAULT_ALLOWED_SCHEMES = ['http:', 'https:'];
+
+/** True when `scheme` (e.g. "https:") is permitted for navigation under `policy`. */
+export function isUrlSchemeAllowed(scheme: string, policy: SecurityPolicy): boolean {
+  const allowed = policy.allowedSchemes && policy.allowedSchemes.length > 0
+    ? policy.allowedSchemes
+    : DEFAULT_ALLOWED_SCHEMES;
+  return allowed.map((s) => s.toLowerCase().replace(/:$/, '') + ':').includes(scheme.toLowerCase());
+}
+
+/** Checks whether navigating to `url` is permitted by the configured scheme/domain policy. */
 export function checkUrlSecurity(
   url: string,
   policy: SecurityPolicy
 ): { allowed: boolean; reason?: string } {
   const trimmed = url.trim();
-  if (!trimmed || trimmed === 'about:blank' || trimmed.startsWith('data:')) {
+  if (!trimmed || trimmed === 'about:blank') {
     return { allowed: true };
   }
 
@@ -47,6 +57,14 @@ export function checkUrlSecurity(
     parsed = new URL(/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ? trimmed : `https://${trimmed}`);
   } catch {
     return { allowed: false, reason: `Invalid URL: ${url}` };
+  }
+
+  // Scheme allowlist: blocks javascript:/file:/chrome:/data:/etc. by default.
+  if (!isUrlSchemeAllowed(parsed.protocol, policy)) {
+    return {
+      allowed: false,
+      reason: `URL scheme "${parsed.protocol}" is blocked by security policy (allowed: ${(policy.allowedSchemes ?? DEFAULT_ALLOWED_SCHEMES).join(', ')}).`,
+    };
   }
 
   const host = parsed.hostname.toLowerCase();
@@ -66,6 +84,40 @@ export function checkUrlSecurity(
   }
 
   return { allowed: true };
+}
+
+/**
+ * Resolves `candidate` to its realpath and verifies it is the allowed upload directory
+ * itself or inside it. Returns the realpath on success; throws otherwise. When no
+ * allowedDir is configured the (realpath-resolved) candidate is returned unchanged —
+ * uploads stay zero-friction unless an operator opts into a sandbox directory.
+ */
+export function assertUploadPathAllowed(candidate: string, allowedDir?: string): string {
+  const abs = path.resolve(candidate);
+  let real: string;
+  try {
+    real = fs.realpathSync(abs);
+  } catch {
+    throw new Error(`Upload file not found: ${abs}`);
+  }
+
+  if (!allowedDir) return real;
+
+  const allowedAbs = path.resolve(allowedDir);
+  let allowedReal: string;
+  try {
+    allowedReal = fs.realpathSync(allowedAbs);
+  } catch {
+    allowedReal = allowedAbs;
+  }
+
+  if (real !== allowedReal && !real.startsWith(allowedReal + path.sep)) {
+    throw new Error(
+      `Upload path "${real}" is outside the allowed upload directory "${allowedReal}". ` +
+        `Set --allowed-dir / CBH_ALLOWED_DIR to a directory containing the file, or remove the restriction.`
+    );
+  }
+  return real;
 }
 
 /** Checks whether clicking/submitting `targetLabel` matches a gated destructive action policy. */

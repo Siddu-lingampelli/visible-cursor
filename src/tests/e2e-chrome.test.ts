@@ -305,6 +305,121 @@ test('MCP stdio server defaults to lean browser_exec and supports --full-tools',
   }
 });
 
+test('MCP browser_exec/browser_batch reject eval and confirm over real stdio; daemon rejects unauthenticated requests', async () => {
+  const cliPath = path.join(distDir, 'cli.js');
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cbh-mcp-sec-'));
+  const prevHome = process.env.CURSOR_BROWSER_HOME;
+  process.env.CURSOR_BROWSER_HOME = tempHome;
+
+  // Start a real daemon session so raw HTTP can be probed against its port/token.
+  const { DaemonClient } = await import('../daemon/client.js');
+  const client = new DaemonClient('mcp-sec-test');
+  let meta: Awaited<ReturnType<DaemonClient['ensureStarted']>> | undefined;
+  const proc = spawn(process.execPath, [cliPath, 'mcp'], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, CURSOR_BROWSER_HOME: tempHome },
+  });
+  try {
+    const responses: Array<Record<string, unknown>> = [];
+    let buffer = '';
+    proc.stdout.on('data', (chunk) => {
+      buffer += String(chunk);
+      let idx: number;
+      while ((idx = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line) continue;
+        try {
+          responses.push(JSON.parse(line) as Record<string, unknown>);
+        } catch {}
+      }
+    });
+    const sendMsg = (msg: Record<string, unknown>) => proc.stdin.write(`${JSON.stringify(msg)}\n`);
+    const waitForId = async (id: number) => {
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        const found = responses.find((r) => r.id === id);
+        if (found) return found;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      throw new Error(`Timed out waiting for MCP response id=${id}`);
+    };
+    const callTool = async (id: number, name: string, args: Record<string, unknown>) => {
+      sendMsg({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name, arguments: args },
+      });
+      const resp = await waitForId(id);
+      const content = (resp.result as { content?: Array<{ text?: string }> })?.content ?? [];
+      return content.map((c) => c.text ?? '').join('\n');
+    };
+
+    sendMsg({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'test-client', version: '1.0.0' },
+      },
+    });
+    assert.ok((await waitForId(1)).result);
+    sendMsg({ jsonrpc: '2.0', method: 'notifications/initialized' });
+
+    // browser_exec: eval + confirm + deny are refused before any daemon round-trip.
+    const evalText = await callTool(2, 'browser_exec', {
+      action: 'eval',
+      params: { expression: '1+1' },
+      session: 'mcp-sec-test',
+    });
+    assert.match(evalText, /Blocked.*eval/);
+
+    const confirmText = await callTool(3, 'browser_exec', {
+      action: 'confirm',
+      params: { id: 'conf-1' },
+      session: 'mcp-sec-test',
+    });
+    assert.match(confirmText, /Blocked.*confirm/);
+
+    // browser_batch: a blocked step refuses the whole batch up front.
+    const batchText = await callTool(4, 'browser_batch', {
+      steps: [
+        { action: 'open', args: { url: 'about:blank' } },
+        { action: 'deny', args: { id: 'conf-1' } },
+      ],
+      session: 'mcp-sec-test',
+    });
+    assert.match(batchText, /Blocked.*deny/);
+
+    // Daemon HTTP gate: no token -> 403; wrong token -> 403; Origin header -> 403; valid token -> 200.
+    meta = await client.ensureStarted({ session: 'mcp-sec-test' });
+    assert.ok(meta.token && /^[0-9a-f]{64}$/.test(meta.token), 'daemon must issue a 64-hex token');
+
+    const health = async (headers: Record<string, string>) =>
+      fetch(`http://127.0.0.1:${meta!.daemonPort}/health`, { headers });
+
+    assert.equal((await health({})).status, 403);
+    assert.equal((await health({ Authorization: `Bearer ${'0'.repeat(64)}` })).status, 403);
+    assert.equal(
+      (await health({ Authorization: `Bearer ${meta.token}`, Origin: 'https://evil.example.com' })).status,
+      403
+    );
+    assert.equal((await health({ Authorization: `Bearer ${meta.token}` })).status, 200);
+  } finally {
+    proc.kill();
+    await client.closeIfRunning().catch(() => {});
+    if (prevHome === undefined) {
+      delete process.env.CURSOR_BROWSER_HOME;
+    } else {
+      process.env.CURSOR_BROWSER_HOME = prevHome;
+    }
+    fs.rmSync(tempHome, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  }
+});
+
 test('live Chrome verifies Shadow DOM, occlusion hit-test, semantic nth/within find, downloads, PDF, reader, clipboard, network mock, emulation, diff, recording, and security guardrails', async () => {
   const demo = await startDemoPageServer();
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cbh-adv-'));
