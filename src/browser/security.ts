@@ -60,10 +60,12 @@ export function checkUrlSecurity(
   }
 
   // Scheme allowlist: blocks javascript:/file:/chrome:/data:/etc. by default.
+  // NOTE (breaking change): data: URLs were previously allowed unconditionally; they are
+  // now opt-in via --allowed-schemes (e.g. `--allowed-schemes http,https,data`).
   if (!isUrlSchemeAllowed(parsed.protocol, policy)) {
     return {
       allowed: false,
-      reason: `URL scheme "${parsed.protocol}" is blocked by security policy (allowed: ${(policy.allowedSchemes ?? DEFAULT_ALLOWED_SCHEMES).join(', ')}).`,
+      reason: `URL scheme "${parsed.protocol}" is blocked by security policy (allowed: ${(policy.allowedSchemes ?? DEFAULT_ALLOWED_SCHEMES).join(', ')}). To permit it, pass --allowed-schemes including "${parsed.protocol.replace(':', '')}".`,
     };
   }
 

@@ -492,7 +492,7 @@ test('upload path restriction realpath-checks against the allowed directory', ()
 test('verifyGroundedOutput passes when URLs and array item names match visited/observed evidence', () => {
   const evidence = {
     visitedUrls: new Set([
-      'https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html?x=1#frag',
+      'https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html#frag',
       'https://www.google.com/maps/search/Kukatpally',
     ]),
     observedTexts: [
@@ -513,7 +513,7 @@ test('verifyGroundedOutput passes when URLs and array item names match visited/o
       {
         title: 'Tipping the Velvet',
         price: '£53.74',
-        url: 'https://books.toscrape.com/catalogue/tipping-the-velvet_999/index.html?utm=1',
+        url: 'https://books.toscrape.com/catalogue/tipping-the-velvet_999/index.html',
       },
     ],
     clinics: [

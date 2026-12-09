@@ -24,6 +24,11 @@ function textResult(text: string) {
   return { content: [{ type: 'text' as const, text }] };
 }
 
+/** Tool-error result so hosts surface blocked actions as failures, not successes. */
+function blockedResult(text: string) {
+  return { content: [{ type: 'text' as const, text }], isError: true };
+}
+
 /** Actions that must never be reachable through MCP by default (arbitrary JS / self-approval). */
 export const MCP_BLOCKED_ACTIONS = new Set(['eval', 'confirm', 'deny']);
 
@@ -42,6 +47,29 @@ export function mcpBlockedActionMessage(action: string): string {
     return 'Blocked: the `eval` action is disabled in MCP by default (arbitrary JavaScript execution). Set CBH_ALLOW_EVAL=1 (or allowEval) to enable it for trusted local use.';
   }
   return `Blocked: the \`${action}\` action cannot be executed via MCP — destructive-action approvals must come from the human via the CLI (\`cursor-browser ${action} <id>\`), never self-approved by an agent.`;
+}
+
+/**
+ * Returns the first blocked action name inside a (possibly nested) batch step list,
+ * or null when every step is allowed. Used to close the `browser_exec {action:'batch'}`
+ * bypass where unsafe steps hide inside params.steps.
+ */
+export function findBlockedBatchAction(
+  steps: unknown,
+  config: Pick<McpServerConfig, 'allowEval'> = {}
+): string | null {
+  if (!Array.isArray(steps)) return null;
+  for (const step of steps) {
+    if (!step || typeof step !== 'object') continue;
+    const action = (step as { action?: unknown }).action;
+    if (typeof action !== 'string') continue;
+    if (!isMcpActionAllowed(action, config)) return action;
+    if (action === 'batch') {
+      const nested = findBlockedBatchAction((step as { args?: { steps?: unknown }; params?: { steps?: unknown } }).args?.steps ?? (step as { params?: { steps?: unknown } }).params?.steps, config);
+      if (nested) return nested;
+    }
+  }
+  return null;
 }
 
 /** Creates and configures the MCP server instance according to `mcpMode` (`compact` | `single` | `full`). */
@@ -104,7 +132,15 @@ export function createMcpServer(config: McpServerConfig = {}): {
     },
     async ({ action, params, session }: { action: string; params?: Record<string, unknown>; session?: string }) => {
       if (!isMcpActionAllowed(action, config)) {
-        return textResult(mcpBlockedActionMessage(action));
+        return blockedResult(mcpBlockedActionMessage(action));
+      }
+      // Close the batch bypass: browser_exec {action:'batch'} must not smuggle
+      // eval/confirm/deny inside params.steps past the per-action check above.
+      if (action === 'batch') {
+        const blockedStep = findBlockedBatchAction(params?.steps, config);
+        if (blockedStep) {
+          return blockedResult(mcpBlockedActionMessage(blockedStep));
+        }
       }
       const client = getClient(session);
       const args = params ?? {};
@@ -178,11 +214,10 @@ export function createMcpServer(config: McpServerConfig = {}): {
       stopOnError?: boolean;
       session?: string;
     }) => {
-      // Block unsafe steps up front so no partial batch runs before the refusal.
-      for (const step of steps) {
-        if (step && typeof step.action === 'string' && !isMcpActionAllowed(step.action, config)) {
-          return textResult(mcpBlockedActionMessage(step.action));
-        }
+      // Block unsafe steps (including nested batches) up front so no partial batch runs.
+      const blockedStep = findBlockedBatchAction(steps, config);
+      if (blockedStep) {
+        return blockedResult(mcpBlockedActionMessage(blockedStep));
       }
       const res = await getClient(session).call(
         'batch',
@@ -931,7 +966,7 @@ export function createMcpServer(config: McpServerConfig = {}): {
       // Listing pending approvals is safe/read-only; approving or denying is a human decision
       // and must never be self-approved by an agent via MCP.
       if (action === 'confirm' || action === 'deny') {
-        return textResult(mcpBlockedActionMessage(action));
+        return blockedResult(mcpBlockedActionMessage(action));
       }
       const client = getClient(session);
       const res = await client.call('pendingConfirms', {}, config.daemonOptions);

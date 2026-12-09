@@ -38,15 +38,32 @@ function readMetadata(session: string): SessionMetadata | null {
 }
 
 async function checkHealth(port: number, retries = 2, token?: string): Promise<boolean> {
+  return (await probeHealth(port, retries, token)) === 'healthy';
+}
+
+/**
+ * Probes /health distinguishing "daemon alive but rejecting us (401/403)" from
+ * "nothing listening (connection refused/timeout)". Callers must NOT treat an
+ * auth rejection as a dead daemon — doing so would unlink the session file of a
+ * live daemon and orphan it (the file holds the only copy of its current token).
+ */
+export async function probeHealth(
+  port: number,
+  retries = 2,
+  token?: string
+): Promise<'healthy' | 'auth-rejected' | 'unreachable'> {
   for (let i = 0; i <= retries; i++) {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/health`, {
         headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         signal: AbortSignal.timeout(1500),
       });
+      if (res.status === 401 || res.status === 403) {
+        return 'auth-rejected';
+      }
       if (res.ok) {
         const json = (await res.json()) as DaemonResponse<{ connected?: boolean }>;
-        if (json.ok && json.data?.connected) return true;
+        if (json.ok && json.data?.connected) return 'healthy';
       }
     } catch {
       // retry briefly in case daemon/Chrome is busy rendering
@@ -55,7 +72,7 @@ async function checkHealth(port: number, retries = 2, token?: string): Promise<b
       await new Promise((r) => setTimeout(r, 150));
     }
   }
-  return false;
+  return 'unreachable';
 }
 
 function killPidBestEffort(pid: number | null | undefined): void {
@@ -210,9 +227,16 @@ export async function listActiveSessions(): Promise<SessionMetadata[]> {
     const full = path.join(dir, file);
     try {
       const meta = JSON.parse(fs.readFileSync(full, 'utf8')) as SessionMetadata;
-      if (await checkHealth(meta.daemonPort, 2, meta.token)) {
+      const probe = await probeHealth(meta.daemonPort, 2, meta.token);
+      if (probe === 'healthy') {
+        active.push(meta);
+      } else if (probe === 'auth-rejected') {
+        // Daemon is ALIVE but rejecting our token (stale client / corrupt token).
+        // Keep the session file: it holds the only copy of the current token.
+        // Surface it as known-but-unverified rather than orphaning the daemon.
         active.push(meta);
       } else {
+        // Truly unreachable (connection refused/timeout): safe to clean up.
         fs.unlinkSync(full);
       }
     } catch {

@@ -37,6 +37,7 @@ function parseCliArgs(argv: string[]): Record<string, string | boolean> {
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: DaemonResponse): void {
+  if (res.destroyed || res.writableEnded) return;
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(body));
 }
@@ -50,9 +51,10 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
   for await (const chunk of req) {
     total += chunk.length;
     if (total > MAX_DAEMON_BODY_BYTES) {
+      // Do NOT destroy the socket: the caller must still be able to send the 413
+      // response on it. Drain nothing further and throw; the handler replies 413.
       const err = new Error('Request body exceeds the 5 MB daemon limit.') as Error & { status?: number };
       err.status = 413;
-      req.destroy();
       throw err;
     }
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -529,6 +531,16 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
   const daemonToken = crypto.randomBytes(32).toString('hex');
 
   const server = http.createServer(async (req, res) => {
+    // Outer safety net: never let a handler throw (e.g. writing to a dead socket)
+    // crash the daemon via an unhandled rejection.
+    try {
+      await handleDaemonRequest(req, res);
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'Internal daemon error.' });
+    }
+  });
+
+  async function handleDaemonRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     resetIdleTimer();
     const authError = checkDaemonRequestAuth(req.headers, daemonToken);
     if (authError) {
@@ -579,7 +591,7 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
     }
 
     sendJson(res, 404, { ok: false, error: 'Not found' });
-  });
+  }
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);

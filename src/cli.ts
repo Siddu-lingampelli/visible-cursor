@@ -204,7 +204,8 @@ Global Options:
   --proxy <url>                 Launch Chrome behind HTTP/SOCKS proxy server
   --allowed-domains <csv>       Restrict navigation to matching domains (supports *.domain)
   --blocked-domains <csv>       Block navigation to matching domains
-  --allowed-schemes <csv>       Allowed URL schemes (default: http,https; e.g. http,https,file)
+  --allowed-schemes <csv>       Allowed URL schemes (default: http,https — javascript:/file:/chrome:/data: blocked;
+                                add e.g. data,file to permit them)
   --allowed-dir <dir>           Restrict upload to files inside this directory (realpath-checked)
   --guard-destructive           Require 'confirm <id>' before destructive clicks (Delete, Pay, etc.)
   --confirm-actions <csv>       Custom destructive action keywords requiring confirmation

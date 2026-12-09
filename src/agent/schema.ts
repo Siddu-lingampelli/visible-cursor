@@ -191,7 +191,8 @@ function normalizeUrlForGrounding(raw: string): string | null {
   try {
     const u = new URL(raw);
     const pathname = u.pathname.replace(/\/+$/, '') || '/';
-    return `${u.origin}${pathname}`;
+    const search = u.searchParams.toString();
+    return `${u.origin}${pathname}${search ? `?${search}` : ''}`;
   } catch {
     return null;
   }
@@ -200,11 +201,13 @@ function normalizeUrlForGrounding(raw: string): string | null {
 /**
  * Verifies that structured output is grounded in pages actually visited/observed during the run.
  *
- * - URL grounding: any http(s) string must match a visited URL (origin + pathname, ignoring
- *   trailing slashes and query/hash) or appear in observed text (verbatim or normalized).
- * - Entity grounding: objects inside arrays with a `name`/`title` field (length >= 4, sentinel
- *   values like "Not listed"/"N/A" ignored) must appear in observed text — matched in full, or
- *   (for multi-word names) via their distinctive tokens, so genuine data never false-positives.
+ * - URL grounding: any http(s) string must match a visited URL exactly (origin + pathname +
+ *   query string; hash and trailing slashes ignored) or appear verbatim/full-normalized in
+ *   observed text. Substring-only or query-stripped matches do NOT count.
+ * - Entity grounding: any object carrying a `name`/`title` field (any key casing, length >= 4,
+ *   sentinel values like "Not listed"/"N/A" ignored) — whether a direct array element, a nested
+ *   entity, or the root object — must appear in observed text, matched in full or with its
+ *   distinctive tokens co-occurring within a single observed line.
  *
  * Numbers, booleans, prices, and sentinel strings are never flagged.
  */
@@ -220,12 +223,21 @@ export function verifyGroundedOutput(data: unknown, evidence: GroundingEvidence)
     if (typeof t === 'string' && t) observedLower.push(t.toLowerCase());
   }
   const observedJoined = observedLower.join('\n');
+  // Lines across all observed texts: token co-occurrence must happen within ONE line.
+  const observedLines: string[] = [];
+  for (const t of observedLower) {
+    for (const line of t.split('\n')) {
+      const clean = line.trim();
+      if (clean) observedLines.push(clean);
+    }
+  }
 
   const urlIsGrounded = (value: string): boolean => {
     const normalized = normalizeUrlForGrounding(value);
     if (normalized && visitedNormalized.has(normalized)) return true;
+    // Exact (full-string) presence in observed text only — no substring shortcuts.
     if (observedJoined.includes(value.toLowerCase())) return true;
-    if (normalized && observedJoined.includes(normalized.toLowerCase())) return true;
+    if (normalized && observedLines.some((line) => line === normalized.toLowerCase())) return true;
     return false;
   };
 
@@ -234,14 +246,29 @@ export function verifyGroundedOutput(data: unknown, evidence: GroundingEvidence)
     if (observedJoined.includes(needle)) return true;
     const tokens = needle.split(/[^a-z0-9]+/).filter((t) => t.length >= 4);
     if (tokens.length >= 2) {
-      // Primary distinctive tokens (longest few) must all appear in observed text.
+      // Distinctive tokens must co-occur within a single observed line (not scattered
+      // across unrelated listings in the joined corpus).
       const distinctive = [...tokens].sort((a, b) => b.length - a.length).slice(0, 3);
-      if (distinctive.every((t) => observedJoined.includes(t))) return true;
+      if (observedLines.some((line) => distinctive.every((t) => line.includes(t)))) return true;
     }
     return false;
   };
 
-  const walk = (value: unknown, atPath: string, insideArrayObject: boolean): void => {
+  const checkEntityFields = (obj: Record<string, unknown>, atPath: string): void => {
+    for (const [key, fieldValue] of Object.entries(obj)) {
+      const lowerKey = key.toLowerCase();
+      if (lowerKey !== 'name' && lowerKey !== 'title') continue;
+      if (typeof fieldValue !== 'string') continue;
+      const trimmedField = fieldValue.trim();
+      if (trimmedField.length < 4) continue;
+      if (SENTINEL_NAME_VALUES.has(normalizeForGrounding(trimmedField))) continue;
+      if (!nameIsGrounded(trimmedField)) {
+        issues.push(`${atPath}.${key}: unobserved ${key} ${JSON.stringify(fieldValue)} never appeared on any visited page`);
+      }
+    }
+  };
+
+  const walk = (value: unknown, atPath: string, isRootOrArrayItem: boolean): void => {
     if (typeof value === 'string') {
       const trimmed = value.trim();
       if (/^https?:\/\//i.test(trimmed) && !urlIsGrounded(trimmed)) {
@@ -255,25 +282,18 @@ export function verifyGroundedOutput(data: unknown, evidence: GroundingEvidence)
     }
     if (value !== null && typeof value === 'object') {
       const obj = value as Record<string, unknown>;
-      if (insideArrayObject) {
-        for (const field of ['name', 'title'] as const) {
-          const fieldValue = obj[field];
-          if (typeof fieldValue !== 'string') continue;
-          const trimmedField = fieldValue.trim();
-          if (trimmedField.length < 4) continue;
-          if (SENTINEL_NAME_VALUES.has(normalizeForGrounding(trimmedField))) continue;
-          if (!nameIsGrounded(trimmedField)) {
-            issues.push(`${atPath}.${field}: unobserved ${field} ${JSON.stringify(fieldValue)} never appeared on any visited page`);
-          }
-        }
+      // Check entity fields at the root, on array elements, and on nested entity objects
+      // (context propagates through plain-object fields instead of resetting).
+      if (isRootOrArrayItem || 'name' in obj || 'title' in obj || 'Name' in obj || 'Title' in obj) {
+        checkEntityFields(obj, atPath);
       }
       for (const [key, child] of Object.entries(obj)) {
-        walk(child, `${atPath}.${key}`, false);
+        walk(child, `${atPath}.${key}`, isRootOrArrayItem);
       }
     }
   };
 
-  walk(data, '$', false);
+  walk(data, '$', true);
   return { grounded: issues.length === 0, issues };
 }
 

@@ -641,7 +641,9 @@ export async function runAgentTask(
   // Runtime grounding evidence: every URL actually landed on + every text actually observed.
   // Structured outputs are verified against this so fabricated URLs/items cannot slip through.
   const observedUrls = new Set<string>();
-  const observedTexts: string[] = [];
+  // Deduped + capped: grounding only needs membership tests, and snapshots repeat heavily.
+  const MAX_OBSERVED_TEXTS = 400;
+  const observedTextSet = new Set<string>();
   let groundingRetryCount = 0;
   const groundingEnabled = options.verifyGrounding !== false && Boolean(options.schema);
   const noteObservedUrl = (url?: string): void => {
@@ -649,13 +651,23 @@ export async function runAgentTask(
   };
   const noteObservedTexts = (...texts: Array<string | undefined>): void => {
     for (const t of texts) {
-      if (typeof t === 'string' && t) observedTexts.push(t);
+      if (typeof t !== 'string' || !t) continue;
+      if (observedTextSet.has(t)) continue;
+      if (observedTextSet.size >= MAX_OBSERVED_TEXTS) continue;
+      observedTextSet.add(t);
     }
+  };
+  const getObservedTexts = (): string[] => [...observedTextSet];
+  // Rejection notes for custom deciders (who have no history channel): queued and
+  // prepended to the next observation so the decider actually sees why it was refused.
+  let pendingDeciderNote: string | null = null;
+  const queueDeciderRetryNote = (note: string): void => {
+    if (customDecider) pendingDeciderNote = note;
   };
   /** Runs the grounding verifier over an accepted payload; returns issues to surface, if any. */
   const checkGrounding = (parsed: unknown): string[] => {
     if (!groundingEnabled || parsed === undefined) return [];
-    return verifyGroundedOutput(parsed, { visitedUrls: observedUrls, observedTexts }).issues;
+    return verifyGroundedOutput(parsed, { visitedUrls: observedUrls, observedTexts: getObservedTexts() }).issues;
   };
   const groundingRetryNote = (issues: string[]): string =>
     `Grounding check failed — these entries were never observed on any visited page or browser_read output: ${issues.join('; ')}. Either navigate to and browser_read them, or remove them from data_json.`;
@@ -697,7 +709,13 @@ export async function runAgentTask(
 
     const invokeModelWithVisionFallback = async (): Promise<AgentTurnDecision> => {
       if (customDecider) {
-        return await customDecider([observationText], {
+        // Surface any queued schema/grounding rejection so programmatic deciders are
+        // told why their previous finish attempt was refused (they have no history).
+        const messages: unknown[] = pendingDeciderNote
+          ? [`Previous attempt rejected: ${pendingDeciderNote}`, observationText]
+          : [observationText];
+        pendingDeciderNote = null;
+        return await customDecider(messages, {
           visionAttached: Boolean(screenshotBase64),
           screenshotBase64,
         });
@@ -832,6 +850,8 @@ export async function runAgentTask(
             anthropicHistory.push({ role: 'user', content: retryNote });
           } else if (!customDecider) {
             openAiHistory.push({ role: 'user', content: retryNote });
+          } else {
+            queueDeciderRetryNote(retryNote);
           }
           continue;
         }
@@ -848,6 +868,8 @@ export async function runAgentTask(
             anthropicHistory.push({ role: 'user', content: retryNote });
           } else if (!customDecider) {
             openAiHistory.push({ role: 'user', content: retryNote });
+          } else {
+            queueDeciderRetryNote(retryNote);
           }
           continue;
         }
@@ -910,6 +932,8 @@ export async function runAgentTask(
                   anthropicResults.push({ type: 'tool_result', tool_use_id: tc.id, content: gMsg });
                 } else if (!customDecider) {
                   openAiHistory.push({ role: 'tool', tool_call_id: tc.id, content: gMsg });
+                } else {
+                  queueDeciderRetryNote(gMsg);
                 }
                 continue;
               }
@@ -938,6 +962,8 @@ export async function runAgentTask(
                   tool_call_id: tc.id,
                   content: errMsg,
                 });
+              } else {
+                queueDeciderRetryNote(errMsg);
               }
               continue;
             }
@@ -955,6 +981,8 @@ export async function runAgentTask(
               anthropicResults.push({ type: 'tool_result', tool_use_id: tc.id, content: gMsg });
             } else if (!customDecider) {
               openAiHistory.push({ role: 'tool', tool_call_id: tc.id, content: gMsg });
+            } else {
+              queueDeciderRetryNote(gMsg);
             }
             continue;
           }
@@ -1082,6 +1110,7 @@ export async function runAgentTask(
               target: tc.args.target,
               attr: tc.args.attr,
             });
+            noteObservedTexts(String(res.value ?? ''));
             resultText = String(res.value ?? '').slice(0, 4000);
             break;
           }
@@ -1095,6 +1124,7 @@ export async function runAgentTask(
               text: tc.args.text,
               ...speedArg,
             });
+            noteObservedTexts(JSON.stringify(res));
             resultText = JSON.stringify(res);
             break;
           }
@@ -1122,6 +1152,7 @@ export async function runAgentTask(
               'diffSnapshot',
               {}
             );
+            noteObservedTexts(res.summary, res.diffText);
             resultText = `${res.summary}\n${res.diffText.slice(0, 2000)}`;
             break;
           }
