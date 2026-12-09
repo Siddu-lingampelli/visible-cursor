@@ -1522,57 +1522,75 @@ export class HumanBrowserController {
     }
 
     const knownTargetIds = new Set(this.targets.keys());
+    let didStartNavigation = false;
+    const onNavStarted = (_params: unknown, sid?: string) => {
+      if (sid === target.sessionId) {
+        didStartNavigation = true;
+      }
+    };
+    cdp.on('Page.frameStartedNavigating', onNavStarted);
+    cdp.on('Page.frameStartedLoading', onNavStarted);
 
-    for (let c = 1; c <= clickCount; c++) {
-      await cdp.send(
-        'Input.dispatchMouseEvent',
-        {
-          type: 'mousePressed',
-          x: point.x,
-          y: point.y,
-          button,
-          buttons: button === 'left' ? 1 : button === 'right' ? 2 : 4,
-          clickCount: c,
-          pointerType: 'mouse',
-        },
-        target.sessionId
-      );
-      if (this.inputMode !== 'fast') {
-        await this.syncOverlayState(target.sessionId, {
-          mode: 'clicking',
-          label: options.label ?? '',
-        });
-        await sleep(Math.max(30, Math.round((45 + prng() * 45) / speed)));
+    try {
+      for (let c = 1; c <= clickCount; c++) {
+        await cdp.send(
+          'Input.dispatchMouseEvent',
+          {
+            type: 'mousePressed',
+            x: point.x,
+            y: point.y,
+            button,
+            buttons: button === 'left' ? 1 : button === 'right' ? 2 : 4,
+            clickCount: c,
+            pointerType: 'mouse',
+          },
+          target.sessionId
+        );
+        if (this.inputMode !== 'fast') {
+          await this.syncOverlayState(target.sessionId, {
+            mode: 'clicking',
+            label: options.label ?? '',
+          });
+          await sleep(Math.max(30, Math.round((45 + prng() * 45) / speed)));
+        }
+
+        await cdp.send(
+          'Input.dispatchMouseEvent',
+          {
+            type: 'mouseReleased',
+            x: point.x,
+            y: point.y,
+            button,
+            buttons: 0,
+            clickCount: c,
+            pointerType: 'mouse',
+          },
+          target.sessionId
+        );
+
+        if (c < clickCount && this.inputMode !== 'fast') {
+          await sleep(Math.max(35, Math.round((55 + prng() * 35) / speed)));
+        }
       }
 
-      await cdp.send(
-        'Input.dispatchMouseEvent',
-        {
-          type: 'mouseReleased',
-          x: point.x,
-          y: point.y,
-          button,
-          buttons: 0,
-          clickCount: c,
-          pointerType: 'mouse',
-        },
-        target.sessionId
-      );
-
-      if (c < clickCount && this.inputMode !== 'fast') {
-        await sleep(Math.max(35, Math.round((55 + prng() * 35) / speed)));
+      await sleep(this.inputMode === 'fast' ? 65 : 320);
+      await this.refreshTargets();
+      let switchedNewTab = false;
+      for (const [tid, rec] of this.targets.entries()) {
+        if (!knownTargetIds.has(tid)) {
+          this.activeTargetId = tid;
+          await this.ensureSessionReady(rec.sessionId);
+          await this.waitForPageSettle(rec.sessionId, 6000);
+          switchedNewTab = true;
+          break;
+        }
       }
-    }
-
-    await sleep(this.inputMode === 'fast' ? 25 : 320);
-    await this.refreshTargets();
-    for (const [tid, rec] of this.targets.entries()) {
-      if (!knownTargetIds.has(tid)) {
-        this.activeTargetId = tid;
-        await this.ensureSessionReady(rec.sessionId);
-        await this.waitForPageSettle(rec.sessionId, 6000);
-        break;
+      if (!switchedNewTab && didStartNavigation) {
+        await this.waitForPageSettle(target.sessionId, 6000);
       }
+    } finally {
+      cdp.off('Page.frameStartedNavigating', onNavStarted);
+      cdp.off('Page.frameStartedLoading', onNavStarted);
     }
 
     const active = this.ensureActiveTarget();
