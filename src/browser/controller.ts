@@ -15,7 +15,8 @@ import {
   generateHumanScrollSteps,
   pickHumanTargetPoint,
 } from '../cursor/motion.js';
-import { buildCursorOverlayScript } from '../cursor/overlay.js';
+import { buildCursorOverlayScript, resolveThemeRgb } from '../cursor/overlay.js';
+import type { CursorTheme } from '../types.js';
 import type {
   BrowserCookie,
   ConsoleEntry,
@@ -147,6 +148,7 @@ export interface ControllerStartOptions {
   speed?: number;
   headless?: boolean;
   mode?: InputMode;
+  theme?: CursorTheme;
 }
 
 /**
@@ -175,6 +177,8 @@ export class HumanBrowserController {
     visible: true,
     mode: 'idle',
   };
+
+  private theme: CursorTheme = 'glacial-cyan';
 
   private lastSnapshot: SnapshotElement[] = [];
   private lastSnapshotText = '';
@@ -215,6 +219,29 @@ export class HumanBrowserController {
     return { mode: this.inputMode, headless: this.headless };
   }
 
+  /** Updates the cursor theme at runtime (built-in name or #rrggbb hex). */
+  setTheme(theme: CursorTheme): { theme: CursorTheme } {
+    this.theme = theme;
+    // Inject theme into all active frames
+    const cdp = this.requireCdp();
+    const sessions = [...this.configuredSessions, ...this.configuredIframeSessions];
+    for (const sessionId of sessions) {
+      try {
+        cdp.send(
+          'Runtime.evaluate',
+          { expression: `window.__cbhCursor && window.__cbhCursor.setTheme("${resolveThemeRgbString(theme)}")` },
+          sessionId
+        ).catch(() => {});
+      } catch {}
+    }
+    return { theme: this.theme };
+  }
+
+  /** Returns the current cursor theme. */
+  getTheme(): CursorTheme {
+    return this.theme;
+  }
+
   async start(options: ControllerStartOptions): Promise<{
     cdpPort: number;
     chromePid: number | null;
@@ -228,6 +255,7 @@ export class HumanBrowserController {
     this.autoDialog = options.autoDialog !== false;
     this.securityPolicy = options.securityPolicy ?? {};
     this.userDataDir = options.userDataDir;
+    this.theme = options.theme ?? 'glacial-cyan';
 
     let wsEndpoint: string;
     if (options.cdpPort || options.autoConnect) {
@@ -630,7 +658,7 @@ export class HumanBrowserController {
       if (!(this.headless && this.inputMode === 'fast')) {
         await cdp.send(
           'Page.addScriptToEvaluateOnNewDocument',
-          { source: buildCursorOverlayScript(this.cursor) },
+          { source: buildCursorOverlayScript(this.cursor, this.theme) },
           sessionId
         );
       }
@@ -664,7 +692,7 @@ export class HumanBrowserController {
     try {
       await cdp.send(
         'Runtime.evaluate',
-        { expression: buildCursorOverlayScript(this.cursor) },
+        { expression: buildCursorOverlayScript(this.cursor, this.theme) },
         sessionId
       );
     } catch {
@@ -3378,4 +3406,10 @@ export class HumanBrowserController {
     this.configuredIframeSessions.clear();
     this.activeTargetId = null;
   }
+}
+
+/** Helper to resolve theme name/hex to "r, g, b" string for CSS custom property. */
+function resolveThemeRgbString(theme: string): string {
+  const [r, g, b] = resolveThemeRgb(theme);
+  return `${r}, ${g}, ${b}`;
 }

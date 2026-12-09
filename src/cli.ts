@@ -8,7 +8,7 @@ import { loadJsonSchema } from './agent/schema.js';
 import { DaemonClient, listActiveSessions, type EnsureDaemonOptions } from './daemon/client.js';
 import { startDemoPageServer } from './demo/page.js';
 import { startMcpServer } from './mcp/server.js';
-import type { BatchStep, InputMode, McpMode, SnapshotResult, TabInfo, VisionMode } from './types.js';
+import type { BatchStep, CursorTheme, InputMode, McpMode, SnapshotResult, TabInfo, VisionMode } from './types.js';
 
 interface ParsedCli {
   command: string;
@@ -61,6 +61,7 @@ const VALUE_FLAGS = new Set([
   'save-flow',
   'vars',
   'max-observed-texts',
+  'theme',
 ]);
 
 export function parseCli(argv: string[]): ParsedCli {
@@ -195,6 +196,11 @@ Automation & Integrations:
   sessions                      List active browser sessions
   close                         Close Chrome & stop daemon for current session
 
+Theme & Appearance:
+  themes                        List all 30 built-in cursor themes with hex codes
+  set-theme <name|#hex>         Change cursor & corner-glow color live (e.g. tangerine-orange, #ff6600)
+  get-theme                     Show current cursor theme
+
 Global Options:
   --session <name>              Isolated Chrome session & profile (default: "default")
   --headless                    Launch Chrome with --headless=new (for CI/background runs)
@@ -214,6 +220,7 @@ Global Options:
   --chrome-path <path>          Custom Chrome/Chromium executable path
   --profile <dir>               Custom Chrome user-data-dir path
   --width <px> --height <px>    Initial Chrome window dimensions (default: 1366x880)
+  --theme <name|#hex>           Cursor theme: 30 built-ins (glacial-cyan, tangerine-orange, etc.) or custom #rrggbb
   --json                        Output JSON
 `;
 }
@@ -239,6 +246,7 @@ function getDaemonOptions(flags: Record<string, string | boolean>): EnsureDaemon
     speed: typeof flags.speed === 'string' ? Number(flags.speed) : undefined,
     headless: Boolean(flags.headless),
     mode: flags.mode === 'fast' ? 'fast' : flags.mode === 'human' ? 'human' : undefined,
+    theme: typeof flags.theme === 'string' ? (flags.theme as CursorTheme) : undefined,
   };
 }
 
@@ -475,6 +483,35 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       daemonOpts
     );
     printOutput(res, asJson, `Mode set to ${res.mode} (headless=${String(res.headless)})`);
+    return;
+  }
+
+  if (command === 'themes') {
+    const { CURSOR_THEMES, DEFAULT_THEME } = await import('./cursor/overlay.js');
+    const lines = Object.entries(CURSOR_THEMES).map(([name, [r, g, b]]) => {
+      const hex = '#' + [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('');
+      const star = name === DEFAULT_THEME ? ' (default)' : '';
+      return `  ${name.padEnd(22)} ${hex}${star}`;
+    });
+    printOutput(
+      { themes: Object.keys(CURSOR_THEMES), default: DEFAULT_THEME },
+      asJson,
+      `Available cursor themes (30 built-in + custom #rrggbb):\n${lines.join('\n')}`
+    );
+    return;
+  }
+
+  if (command === 'set-theme') {
+    const theme = positionals[0];
+    if (!theme) throw new Error('Usage: cursor-browser set-theme <name|#hex>');
+    const res = await daemon.setTheme(theme as CursorTheme, daemonOpts);
+    printOutput(res, asJson, `Theme set to ${res.theme}`);
+    return;
+  }
+
+  if (command === 'get-theme') {
+    const res = await daemon.getTheme(daemonOpts);
+    printOutput(res, asJson, `Current theme: ${res.theme}`);
     return;
   }
 

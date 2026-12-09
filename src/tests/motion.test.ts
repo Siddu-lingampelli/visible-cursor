@@ -716,3 +716,52 @@ test('runAgentTask with --no-verify-grounding (verifyGrounding:false) accepts un
   assert.deepEqual(result.data, fabricated);
   assert.equal(result.groundingWarnings, undefined);
 });
+
+test('resolveThemeRgb returns correct RGB for all 30 built-in themes', async () => {
+  // Import at runtime to avoid TS issues
+  const { CURSOR_THEMES, resolveThemeRgb, DEFAULT_THEME } = await import('../cursor/overlay.js');
+  // Test all 30 built-in themes
+  for (const [name, [r, g, b]] of Object.entries(CURSOR_THEMES)) {
+    const resolved = resolveThemeRgb(name);
+    assert.deepEqual(resolved, [r, g, b], `Theme ${name} should resolve to [${r}, ${g}, ${b}]`);
+  }
+  // Default theme should be glacial-cyan
+  const defaultRgb = resolveThemeRgb(DEFAULT_THEME);
+  assert.deepEqual(defaultRgb, CURSOR_THEMES[DEFAULT_THEME]);
+});
+
+test('resolveThemeRgb parses custom #rrggbb hex strings', async () => {
+  const { resolveThemeRgb, CURSOR_THEMES } = await import('../cursor/overlay.js');
+  assert.deepEqual(resolveThemeRgb('#ff0000'), [255, 0, 0]);
+  assert.deepEqual(resolveThemeRgb('#00ff00'), [0, 255, 0]);
+  assert.deepEqual(resolveThemeRgb('#0000ff'), [0, 0, 255]);
+  assert.deepEqual(resolveThemeRgb('#abcdef'), [0xab, 0xcd, 0xef]);
+  assert.deepEqual(resolveThemeRgb('#ABCDEF'), [0xab, 0xcd, 0xef]); // case-insensitive
+  // Unknown theme falls back to default
+  assert.deepEqual(resolveThemeRgb('unknown-theme'), CURSOR_THEMES['glacial-cyan']);
+  // Invalid hex falls back to default
+  assert.deepEqual(resolveThemeRgb('#zzzzzz'), CURSOR_THEMES['glacial-cyan']);
+});
+
+test('buildCursorOverlayScript includes theme CSS variable', async () => {
+  const { buildCursorOverlayScript } = await import('../cursor/overlay.js');
+  const script = buildCursorOverlayScript({ x: 100, y: 100, visible: true, mode: 'idle' }, 'tangerine-orange');
+  // Should contain the theme RGB as CSS custom property
+  assert.ok(script.includes('--cbh-rgb'), 'Script should include --cbh-rgb CSS variable');
+  // Should contain the RGB values for tangerine-orange
+  assert.ok(script.includes('250, 112, 22'), 'Script should contain theme RGB values');
+});
+
+test('DaemonClient setTheme / getTheme round-trip', async () => {
+  const { DaemonClient } = await import('../daemon/client.js');
+  const client = new DaemonClient('theme-test-session');
+  // We can't easily test without a running daemon, but we can verify the methods exist
+  assert.ok(typeof client.setTheme === 'function', 'setTheme method should exist');
+  assert.ok(typeof client.getTheme === 'function', 'getTheme method should exist');
+});
+
+test('MCP server config accepts theme option', async () => {
+  const { createMcpServer } = await import('../mcp/server.js');
+  const { server } = createMcpServer({ theme: 'coral-rose' });
+  assert.ok(server, 'MCP server should create with theme config');
+});

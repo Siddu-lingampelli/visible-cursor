@@ -204,6 +204,47 @@ export interface RecordingResult {
 /** Input execution mode: 'human' renders visible curved Bezier motion + typed cadence; 'fast' dispatches instant CDP actions. */
 export type InputMode = 'human' | 'fast';
 
+/** Cursor theme: one of 30 built-in names or a custom #rrggbb hex string. */
+export type CursorTheme =
+  | 'apricot-peach'
+  | 'cadet-teal'
+  | 'chartreuse-lime'
+  | 'cobalt-blue'
+  | 'coral-rose'
+  | 'cornflower-blue'
+  | 'crimson-berry'
+  | 'crisp-white'
+  | 'deep-emerald'
+  | 'dusty-rose'
+  | 'glacial-cyan'
+  | 'lemon-canary'
+  | 'magenta-pink'
+  | 'marigold-amber'
+  | 'olive-khaki'
+  | 'orchid-fuchsia'
+  | 'pastel-lavender'
+  | 'royal-violet'
+  | 'sage-green'
+  | 'sakura-blush'
+  | 'sand-beige'
+  | 'scarlet-red'
+  | 'seafoam-ice'
+  | 'seafoam-mint'
+  | 'silver-ash'
+  | 'sky-blue'
+  | 'steel-blue'
+  | 'tangerine-orange'
+  | 'toasted-caramel'
+  | 'turquoise-teal'
+  | `#${string}`;
+
+/** RGB tuple for theme colors. */
+export interface RgbTuple {
+  r: number;
+  g: number;
+  b: number;
+}
+
 /** Vision escalation strategy for autonomous `run`: 'auto' escalates only on sparse AX trees or failed steps. */
 export type VisionMode = 'auto' | 'on' | 'off';
 
@@ -271,6 +312,7 @@ export interface SessionMetadata {
   headless?: boolean;
   mode?: InputMode;
   speed: number;
+  theme?: CursorTheme;
   createdAt: string;
 }
 

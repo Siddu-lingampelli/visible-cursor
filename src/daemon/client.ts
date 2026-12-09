@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { DaemonResponse, InputMode, SessionMetadata } from '../types.js';
+import type { CursorTheme, DaemonResponse, InputMode, SessionMetadata } from '../types.js';
 import { getSessionFilePath, getSessionsDir, sanitizeSessionName } from './paths.js';
 
 export interface EnsureDaemonOptions {
@@ -25,6 +25,7 @@ export interface EnsureDaemonOptions {
   speed?: number;
   headless?: boolean;
   mode?: InputMode;
+  theme?: CursorTheme;
 }
 
 function readMetadata(session: string): SessionMetadata | null {
@@ -146,6 +147,7 @@ export class DaemonClient {
     if (options.speed) args.push('--speed', String(options.speed));
     if (options.headless) args.push('--headless');
     if (options.mode) args.push('--mode', options.mode);
+    if (options.theme) args.push('--theme', options.theme);
 
     const child = spawn(process.execPath, args, {
       detached: true,
@@ -188,6 +190,16 @@ export class DaemonClient {
       throw new Error(body.error ?? `Action "${action}" failed`);
     }
     return (body.data ?? {}) as T;
+  }
+
+  /** Set cursor theme (built-in name or #rrggbb hex) live mid-session. */
+  async setTheme(theme: CursorTheme, startOptions: EnsureDaemonOptions = {}): Promise<{ theme: CursorTheme }> {
+    return this.call('setTheme', { theme }, startOptions);
+  }
+
+  /** Get current cursor theme. */
+  async getTheme(startOptions: EnsureDaemonOptions = {}): Promise<{ theme: CursorTheme }> {
+    return this.call('getTheme', {}, startOptions);
   }
 
   async closeIfRunning(): Promise<boolean> {

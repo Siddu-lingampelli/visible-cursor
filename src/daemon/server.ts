@@ -6,6 +6,7 @@ import { HumanBrowserController, type SearchEngine } from '../browser/controller
 import type {
   BatchStep,
   BrowserCookie,
+  CursorTheme,
   DaemonResponse,
   InputMode,
   SecurityPolicy,
@@ -445,6 +446,10 @@ export async function dispatchControllerAction(
       return { speed: controller.setSpeed(Number(args.speed ?? 1.0)) };
     case 'setMode':
       return controller.setMode(args.mode === 'fast' ? 'fast' : 'human') as unknown as Record<string, unknown>;
+    case 'setTheme':
+      return controller.setTheme(String(args.theme ?? 'glacial-cyan') as CursorTheme) as unknown as Record<string, unknown>;
+    case 'getTheme':
+      return { theme: controller.getTheme() };
     case 'cursor':
       return { cursor: controller.getCursorState(), ...controller.getMode() };
     default:
@@ -479,6 +484,8 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
       undefined,
   };
 
+  const theme = ((typeof flags.theme === 'string' ? flags.theme : process.env.CURSOR_BROWSER_THEME) ?? 'glacial-cyan') as CursorTheme;
+
   const controller = new HumanBrowserController();
   const launchInfo = await controller.start({
     session,
@@ -495,6 +502,7 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
     speed,
     headless,
     mode,
+    theme,
   });
 
   const idleTimeoutMs = Number(process.env.CURSOR_BROWSER_IDLE_MS ?? 3_600_000);

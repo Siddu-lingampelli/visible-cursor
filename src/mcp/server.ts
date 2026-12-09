@@ -2,7 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { DaemonClient, type EnsureDaemonOptions } from '../daemon/client.js';
-import type { McpMode, SnapshotResult, TabInfo } from '../types.js';
+import type { CursorTheme, McpMode, SnapshotResult, TabInfo } from '../types.js';
 
 export interface McpServerConfig {
   defaultSession?: string;
@@ -18,6 +18,8 @@ export interface McpServerConfig {
    * approve them from the CLI instead.
    */
   allowEval?: boolean;
+  /** Cursor theme for the visible cursor overlay (built-in name or #rrggbb hex). */
+  theme?: CursorTheme;
 }
 
 function textResult(text: string) {
@@ -1019,6 +1021,37 @@ export function createMcpServer(config: McpServerConfig = {}): {
         config.daemonOptions
       );
       return textResult(JSON.stringify(res));
+    }
+  );
+
+  // Theme tools (available in all modes)
+  register(
+    'browser_setTheme',
+    {
+      title: 'Set Cursor Theme',
+      description:
+        'Changes the visible cursor & corner-glow color live. Built-in themes: glacial-cyan, tangerine-orange, coral-rose, etc. Or custom #rrggbb hex.',
+      inputSchema: {
+        theme: z.string().describe('Theme name (e.g. tangerine-orange) or #rrggbb hex'),
+        session: sessionField,
+      },
+    },
+    async ({ theme, session }: { theme: string; session?: string }) => {
+      const res = await getClient(session).setTheme(theme as CursorTheme, config.daemonOptions);
+      return textResult(`Cursor theme set to ${res.theme}`);
+    }
+  );
+
+  register(
+    'browser_getTheme',
+    {
+      title: 'Get Current Cursor Theme',
+      description: 'Returns the active cursor theme name or #rrggbb hex.',
+      inputSchema: { session: sessionField },
+    },
+    async ({ session }: { session?: string }) => {
+      const res = await getClient(session).getTheme(config.daemonOptions);
+      return textResult(`Current theme: ${res.theme}`);
     }
   );
 
