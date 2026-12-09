@@ -11,7 +11,7 @@ import type {
   VisionMode,
 } from '../types.js';
 import { saveRecordedFlow } from './replay.js';
-import { isCollectionSizeOnlyViolation, parseStructuredOutput, validateJsonSchema } from './schema.js';
+import { isCollectionSizeOnlyViolation, parseStructuredOutput, validateJsonSchema, verifyGroundedOutput } from './schema.js';
 
 export type LlmProvider = 'openai' | 'anthropic' | 'gemini' | 'openrouter' | 'ollama';
 
@@ -31,6 +31,12 @@ export interface AgentRunOptions {
    * accepted output, and the result is flagged via AgentRunResult.partial.
    */
   allowPartialSchema?: boolean;
+  /**
+   * Runtime grounding verifier: reject finish attempts whose URLs/entities were never
+   * visited/observed during the run. Defaults to true whenever `schema` is provided.
+   * Set false (or pass --no-verify-grounding) to disable.
+   */
+  verifyGrounding?: boolean;
   saveFlowPath?: string;
   controller?: HumanBrowserController;
   provider?: LlmProvider;
@@ -54,6 +60,8 @@ export interface AgentRunResult {
   partial?: boolean;
   /** Schema validation errors remaining on an accepted partial result (empty when fully valid). */
   validationErrors?: string[];
+  /** Grounding issues on an accepted result whose data was still unverified after grounding retries (never silently hidden). */
+  groundingWarnings?: string[];
 }
 
 export interface AgentToolCall {
@@ -630,6 +638,28 @@ export async function runAgentTask(
   // (shape still enforced) instead of trapping the model into fabricating entries.
   let collectionSizeRetryCount = 0;
 
+  // Runtime grounding evidence: every URL actually landed on + every text actually observed.
+  // Structured outputs are verified against this so fabricated URLs/items cannot slip through.
+  const observedUrls = new Set<string>();
+  const observedTexts: string[] = [];
+  let groundingRetryCount = 0;
+  const groundingEnabled = options.verifyGrounding !== false && Boolean(options.schema);
+  const noteObservedUrl = (url?: string): void => {
+    if (url) observedUrls.add(url);
+  };
+  const noteObservedTexts = (...texts: Array<string | undefined>): void => {
+    for (const t of texts) {
+      if (typeof t === 'string' && t) observedTexts.push(t);
+    }
+  };
+  /** Runs the grounding verifier over an accepted payload; returns issues to surface, if any. */
+  const checkGrounding = (parsed: unknown): string[] => {
+    if (!groundingEnabled || parsed === undefined) return [];
+    return verifyGroundedOutput(parsed, { visitedUrls: observedUrls, observedTexts }).issues;
+  };
+  const groundingRetryNote = (issues: string[]): string =>
+    `Grounding check failed — these entries were never observed on any visited page or browser_read output: ${issues.join('; ')}. Either navigate to and browser_read them, or remove them from data_json.`;
+
   const persistFlowIfRequested = (): string | undefined => {
     if (!options.saveFlowPath || recordedSteps.length === 0) return undefined;
     const flow: RecordedFlow = {
@@ -645,6 +675,8 @@ export async function runAgentTask(
   for (let step = 1; step <= maxSteps; step++) {
     const snap = await transport.callAction<SnapshotResult>('snapshot', { includeContext: true });
     finalUrl = snap.url;
+    noteObservedUrl(snap.url);
+    noteObservedTexts(snap.title, snap.text, ...(snap.elements ?? []).map((el) => el.name));
     if (step === 1 && snap.url && snap.url !== 'about:blank') {
       startUrlCaptured = snap.url;
     }
@@ -780,6 +812,7 @@ export async function runAgentTask(
           if (options.allowPartialSchema && parsed !== undefined && isCollectionSizeOnlyViolation(validation.errors)) {
             collectionSizeRetryCount++;
             if (collectionSizeRetryCount >= 2) {
+              const groundingIssues = checkGrounding(parsed);
               const flowPath = persistFlowIfRequested();
               return {
                 summary: decision.text ?? 'Completed without additional actions.',
@@ -789,6 +822,7 @@ export async function runAgentTask(
                 flowPath,
                 partial: true,
                 validationErrors: validation.errors,
+                ...(groundingIssues.length > 0 ? { groundingWarnings: groundingIssues } : {}),
               };
             }
           }
@@ -801,6 +835,23 @@ export async function runAgentTask(
           }
           continue;
         }
+
+        // Schema accepted (valid, or at step === maxSteps): now ground it against visited pages.
+        // Ungrounded data gets up to 2 retries with an explicit note; afterwards it is returned
+        // with groundingWarnings instead of being silently hidden.
+        const groundingIssues = checkGrounding(parsed);
+        if (groundingIssues.length > 0 && step < maxSteps && groundingRetryCount < 2) {
+          groundingRetryCount++;
+          lastStepFailed = true;
+          const retryNote = groundingRetryNote(groundingIssues);
+          if (providerCfg?.provider === 'anthropic') {
+            anthropicHistory.push({ role: 'user', content: retryNote });
+          } else if (!customDecider) {
+            openAiHistory.push({ role: 'user', content: retryNote });
+          }
+          continue;
+        }
+
         const flowPath = persistFlowIfRequested();
         return {
           summary: decision.text ?? 'Completed without additional actions.',
@@ -815,6 +866,7 @@ export async function runAgentTask(
             : !validation.valid
               ? { validationErrors: validation.errors }
               : {}),
+          ...(groundingIssues.length > 0 ? { groundingWarnings: groundingIssues } : {}),
         };
       }
       const flowPath = persistFlowIfRequested();
@@ -847,8 +899,26 @@ export async function runAgentTask(
           if (!validation.valid && options.allowPartialSchema && parsed !== undefined && isCollectionSizeOnlyViolation(validation.errors)) {
             collectionSizeRetryCount++;
             if (collectionSizeRetryCount >= 2 || step >= maxSteps) {
+              // Partial-schema acceptance still goes through grounding; on failure at this
+              // point (retries exhausted or final step) return with groundingWarnings.
+              const partialGroundingIssues = checkGrounding(parsed);
+              if (partialGroundingIssues.length > 0 && step < maxSteps && groundingRetryCount < 2) {
+                groundingRetryCount++;
+                turnHadError = true;
+                const gMsg = groundingRetryNote(partialGroundingIssues);
+                if (providerCfg?.provider === 'anthropic') {
+                  anthropicResults.push({ type: 'tool_result', tool_use_id: tc.id, content: gMsg });
+                } else if (!customDecider) {
+                  openAiHistory.push({ role: 'tool', tool_call_id: tc.id, content: gMsg });
+                }
+                continue;
+              }
               const flowPath = persistFlowIfRequested();
-              return { summary, data: parsed, steps: stepsExecuted, finalUrl, flowPath, partial: true, validationErrors: validation.errors };
+              return {
+                summary, data: parsed, steps: stepsExecuted, finalUrl, flowPath,
+                partial: true, validationErrors: validation.errors,
+                ...(partialGroundingIssues.length > 0 ? { groundingWarnings: partialGroundingIssues } : {}),
+              };
             }
           }
 
@@ -874,8 +944,26 @@ export async function runAgentTask(
             throw new Error(errMsg);
           }
 
+          // Grounding verifier: reject fabricated URLs/items with a retry note (up to 2);
+          // afterwards (or at maxSteps) return the data with groundingWarnings — never hide it.
+          const groundingIssues = checkGrounding(parsed);
+          if (groundingIssues.length > 0 && step < maxSteps && groundingRetryCount < 2) {
+            groundingRetryCount++;
+            turnHadError = true;
+            const gMsg = groundingRetryNote(groundingIssues);
+            if (providerCfg?.provider === 'anthropic') {
+              anthropicResults.push({ type: 'tool_result', tool_use_id: tc.id, content: gMsg });
+            } else if (!customDecider) {
+              openAiHistory.push({ role: 'tool', tool_call_id: tc.id, content: gMsg });
+            }
+            continue;
+          }
+
           const flowPath = persistFlowIfRequested();
-          return { summary, data: parsed, steps: stepsExecuted, finalUrl, flowPath };
+          return {
+            summary, data: parsed, steps: stepsExecuted, finalUrl, flowPath,
+            ...(groundingIssues.length > 0 ? { groundingWarnings: groundingIssues } : {}),
+          };
         }
 
         const flowPath = persistFlowIfRequested();
@@ -894,6 +982,7 @@ export async function runAgentTask(
               url: tc.args.url,
             });
             finalUrl = res.url;
+            noteObservedUrl(res.url);
             resultText = `Opened ${res.url} (${res.title})`;
             break;
           }
@@ -903,6 +992,7 @@ export async function runAgentTask(
               ...speedArg,
             });
             finalUrl = res.url;
+            noteObservedUrl(res.url);
             resultText = `Clicked ${res.clicked} -> ${res.url}`;
             break;
           }
@@ -915,6 +1005,7 @@ export async function runAgentTask(
               ...speedArg,
             });
             finalUrl = res.url;
+            noteObservedUrl(res.url);
             resultText = `Typed into ${res.target} -> ${res.url}`;
             break;
           }
@@ -929,6 +1020,7 @@ export async function runAgentTask(
               }
             );
             finalUrl = res.url;
+            noteObservedUrl(res.url);
             resultText = `Searched "${res.query}" -> ${res.url} (${res.title})`;
             break;
           }
@@ -1007,10 +1099,12 @@ export async function runAgentTask(
             break;
           }
           case 'browser_read': {
-            const res = await transport.callAction<{ title: string; wordCount: number; text: string }>(
+            const res = await transport.callAction<{ url?: string; title: string; wordCount: number; text: string }>(
               'read',
               {}
             );
+            noteObservedUrl(res.url);
+            noteObservedTexts(res.title, res.text);
             resultText = `${res.title} (${res.wordCount} words)\n${res.text.slice(0, 4000)}`;
             break;
           }
@@ -1053,6 +1147,7 @@ export async function runAgentTask(
           case 'browser_back': {
             const res = await transport.callAction<{ url: string }>('back', {});
             finalUrl = res.url;
+            noteObservedUrl(res.url);
             resultText = `Navigated back to ${res.url}`;
             break;
           }
@@ -1080,6 +1175,7 @@ export async function runAgentTask(
               timeoutMs: tc.args.timeout_ms,
             });
             finalUrl = res.url;
+            noteObservedUrl(res.url);
             resultText = `Human completed handoff (${res.resumedBy}) after ${Math.round(res.elapsedMs / 1000)}s -> ${res.url}`;
             break;
           }

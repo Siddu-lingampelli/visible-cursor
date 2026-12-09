@@ -9,7 +9,7 @@ import {
   pickReplayTarget,
   substituteTemplateVars,
 } from '../agent/replay.js';
-import { parseStructuredOutput, validateJsonSchema } from '../agent/schema.js';
+import { parseStructuredOutput, validateJsonSchema, verifyGroundedOutput } from '../agent/schema.js';
 import {
   assertUploadPathAllowed,
   checkUrlSecurity,
@@ -487,4 +487,232 @@ test('upload path restriction realpath-checks against the allowed directory', ()
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('verifyGroundedOutput passes when URLs and array item names match visited/observed evidence', () => {
+  const evidence = {
+    visitedUrls: new Set([
+      'https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html?x=1#frag',
+      'https://www.google.com/maps/search/Kukatpally',
+    ]),
+    observedTexts: [
+      'A Light in the Attic',
+      'The Requiem for a Nun',
+      'Glam Glow Skin Clinic Kukatpally 4.8 stars',
+      'See https://books.toscrape.com/catalogue/tipping-the-velvet_999/index.html for details',
+    ],
+  };
+
+  const data = {
+    books: [
+      {
+        title: 'A Light in the Attic',
+        price: '£51.77',
+        url: 'https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html',
+      },
+      {
+        title: 'Tipping the Velvet',
+        price: '£53.74',
+        url: 'https://books.toscrape.com/catalogue/tipping-the-velvet_999/index.html?utm=1',
+      },
+    ],
+    clinics: [
+      { name: 'Glam Glow Skin Clinic', phone: 'Not listed', rating: 4.8 },
+    ],
+    stats: { count: 2, inStock: true },
+  };
+
+  const res = verifyGroundedOutput(data, evidence);
+  assert.equal(res.grounded, true, res.issues.join('; '));
+  assert.deepEqual(res.issues, []);
+});
+
+test('verifyGroundedOutput catches fabricated URLs and unobserved item names, spares sentinels', () => {
+  const evidence = {
+    visitedUrls: new Set(['https://www.google.com/maps/search/Kukatpally+skincare']),
+    observedTexts: [
+      'Glow Skin Studio',
+      'Results for Kukatpally skincare',
+    ],
+  };
+
+  const data = {
+    clinics: [
+      {
+        name: 'Glow Skin Studio',
+        mapsUrl: 'https://www.google.com/maps/search/Glow+Skin+Studio',
+      },
+      {
+        name: 'Miracle Makeover Lounge',
+        mapsUrl: 'https://www.google.com/maps/search/Miracle+Makeover+Lounge+Kukatpally',
+        phone: 'Not listed',
+      },
+      {
+        name: 'Unknown',
+        phone: 'N/A',
+      },
+    ],
+  };
+
+  const res = verifyGroundedOutput(data, evidence);
+  assert.equal(res.grounded, false);
+  // Fabricated maps URL for the unvisited clinic is flagged at its JSON path...
+  assert.ok(res.issues.some((i) => i.includes('$.clinics[1].mapsUrl') && i.includes('unverified URL')));
+  // ...and the invented clinic name is flagged as unobserved.
+  assert.ok(res.issues.some((i) => i.includes('$.clinics[1].name') && i.includes('Miracle Makeover Lounge')));
+  // Sentinel name/phone values never flag.
+  assert.equal(res.issues.some((i) => i.includes('clinics[2]')), false);
+  assert.equal(res.issues.some((i) => i.includes('phone')), false);
+});
+
+test('runAgentTask grounding verifier rejects fabricated finish_task and accepts observed-only retry', async () => {
+  const schema = {
+    type: 'object',
+    required: ['items'],
+    properties: {
+      items: {
+        type: 'array',
+        minItems: 1,
+        items: {
+          type: 'object',
+          required: ['name', 'url'],
+          properties: {
+            name: { type: 'string', minLength: 1 },
+            url: { type: 'string' },
+          },
+        },
+      },
+    },
+  };
+
+  const goodData = {
+    items: [
+      { name: 'Observed Book Alpha', url: 'https://books.toscrape.com/catalogue/observed_1/index.html' },
+    ],
+  };
+  const fabricatedData = {
+    items: [
+      { name: 'Observed Book Alpha', url: 'https://books.toscrape.com/catalogue/observed_1/index.html' },
+      { name: 'Invented Book Zeta', url: 'https://www.google.com/maps/search/Invented+Book+Zeta' },
+    ],
+  };
+
+  let turn = 0;
+  const result = await runAgentTask(
+    { goal: 'Collect observed books', maxSteps: 6, visionMode: 'off', schema },
+    {
+      async callAction<T>(action: string) {
+        if (action === 'snapshot') {
+          return {
+            url: 'https://books.toscrape.com/catalogue/page-1.html',
+            title: 'Observed Book Alpha',
+            elements: [
+              { ref: '@e1', role: 'link', name: 'Observed Book Alpha', backendDOMNodeId: 1 },
+            ],
+            text: 'URL: https://books.toscrape.com/catalogue/page-1.html\n@e1 [link] "Observed Book Alpha"',
+          } as unknown as T;
+        }
+        if (action === 'read') {
+          return {
+            url: 'https://books.toscrape.com/catalogue/observed_1/index.html',
+            title: 'Observed Book Alpha',
+            wordCount: 12,
+            text: 'Observed Book Alpha details here',
+          } as unknown as T;
+        }
+        return { url: 'https://books.toscrape.com/catalogue/page-1.html', title: 'Catalogue' } as unknown as T;
+      },
+    },
+    async () => {
+      turn++;
+      if (turn === 1) {
+        return { toolCalls: [{ id: 'g1', name: 'browser_read', args: {} }] };
+      }
+      if (turn === 2) {
+        // Genuine observed item + one fabricated URL/name: must be rejected, not silently accepted.
+        return {
+          toolCalls: [
+            {
+              id: 'g2',
+              name: 'finish_task',
+              args: { summary: 'Collected with a fabricated extra entry.', data_json: JSON.stringify(fabricatedData) },
+            },
+          ],
+        };
+      }
+      // Retry: only genuinely observed items.
+      return {
+        toolCalls: [
+          {
+            id: 'g3',
+            name: 'finish_task',
+            args: { summary: 'Collected only observed items after grounding retry.', data_json: JSON.stringify(goodData) },
+          },
+        ],
+      };
+    }
+  );
+
+  assert.equal(turn, 3, 'grounding must reject the fabricated finish and allow a corrected retry');
+  assert.deepEqual(result.data, goodData);
+  assert.equal(result.groundingWarnings, undefined);
+});
+
+test('runAgentTask with --no-verify-grounding (verifyGrounding:false) accepts unverified data silently', async () => {
+  const fabricated = {
+    items: [{ name: 'Completely Invented','url': 'https://example.org/never/visited' }],
+  };
+  let turn = 0;
+  const result = await runAgentTask(
+    {
+      goal: 'No grounding',
+      maxSteps: 4,
+      visionMode: 'off',
+      verifyGrounding: false,
+      schema: {
+        type: 'object',
+        required: ['items'],
+        properties: {
+          items: {
+            type: 'array',
+            minItems: 1,
+            items: {
+              type: 'object',
+              required: ['name', 'url'],
+              properties: { name: { type: 'string' }, url: { type: 'string' } },
+            },
+          },
+        },
+      },
+    },
+    {
+      async callAction<T>(action: string) {
+        if (action === 'snapshot') {
+          return {
+            url: 'https://example.com',
+            title: 'Example',
+            elements: [{ ref: '@e1', role: 'button', name: 'Go', backendDOMNodeId: 1 }],
+            text: 'URL: https://example.com',
+          } as unknown as T;
+        }
+        return { url: 'https://example.com', title: 'Example' } as unknown as T;
+      },
+    },
+    async () => {
+      turn++;
+      return {
+        toolCalls: [
+          {
+            id: `n${turn}`,
+            name: 'finish_task',
+            args: { summary: 'Done without grounding.', data_json: JSON.stringify(fabricated) },
+          },
+        ],
+      };
+    }
+  );
+
+  assert.equal(turn, 1);
+  assert.deepEqual(result.data, fabricated);
+  assert.equal(result.groundingWarnings, undefined);
 });

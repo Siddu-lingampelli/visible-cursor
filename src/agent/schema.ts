@@ -170,6 +170,113 @@ export function isCollectionSizeOnlyViolation(errors: string[]): boolean {
   );
 }
 
+/** Evidence collected during an agent run for the runtime grounding verifier. */
+export interface GroundingEvidence {
+  visitedUrls: Set<string>;
+  observedTexts: string[];
+}
+
+export interface GroundingCheckResult {
+  grounded: boolean;
+  issues: string[];
+}
+
+const SENTINEL_NAME_VALUES = new Set(['not listed', 'not available', 'n/a', 'unknown', 'none', 'null', '-', '—']);
+
+function normalizeForGrounding(value: string): string {
+  return value.toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+function normalizeUrlForGrounding(raw: string): string | null {
+  try {
+    const u = new URL(raw);
+    const pathname = u.pathname.replace(/\/+$/, '') || '/';
+    return `${u.origin}${pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verifies that structured output is grounded in pages actually visited/observed during the run.
+ *
+ * - URL grounding: any http(s) string must match a visited URL (origin + pathname, ignoring
+ *   trailing slashes and query/hash) or appear in observed text (verbatim or normalized).
+ * - Entity grounding: objects inside arrays with a `name`/`title` field (length >= 4, sentinel
+ *   values like "Not listed"/"N/A" ignored) must appear in observed text — matched in full, or
+ *   (for multi-word names) via their distinctive tokens, so genuine data never false-positives.
+ *
+ * Numbers, booleans, prices, and sentinel strings are never flagged.
+ */
+export function verifyGroundedOutput(data: unknown, evidence: GroundingEvidence): GroundingCheckResult {
+  const issues: string[] = [];
+  const visitedNormalized = new Set<string>();
+  for (const raw of evidence.visitedUrls) {
+    const n = normalizeUrlForGrounding(raw);
+    if (n) visitedNormalized.add(n);
+  }
+  const observedLower: string[] = [];
+  for (const t of evidence.observedTexts) {
+    if (typeof t === 'string' && t) observedLower.push(t.toLowerCase());
+  }
+  const observedJoined = observedLower.join('\n');
+
+  const urlIsGrounded = (value: string): boolean => {
+    const normalized = normalizeUrlForGrounding(value);
+    if (normalized && visitedNormalized.has(normalized)) return true;
+    if (observedJoined.includes(value.toLowerCase())) return true;
+    if (normalized && observedJoined.includes(normalized.toLowerCase())) return true;
+    return false;
+  };
+
+  const nameIsGrounded = (value: string): boolean => {
+    const needle = normalizeForGrounding(value);
+    if (observedJoined.includes(needle)) return true;
+    const tokens = needle.split(/[^a-z0-9]+/).filter((t) => t.length >= 4);
+    if (tokens.length >= 2) {
+      // Primary distinctive tokens (longest few) must all appear in observed text.
+      const distinctive = [...tokens].sort((a, b) => b.length - a.length).slice(0, 3);
+      if (distinctive.every((t) => observedJoined.includes(t))) return true;
+    }
+    return false;
+  };
+
+  const walk = (value: unknown, atPath: string, insideArrayObject: boolean): void => {
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (/^https?:\/\//i.test(trimmed) && !urlIsGrounded(trimmed)) {
+        issues.push(`${atPath}: unverified URL ${JSON.stringify(trimmed)} was never visited or observed`);
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      value.forEach((item, idx) => walk(item, `${atPath}[${idx}]`, true));
+      return;
+    }
+    if (value !== null && typeof value === 'object') {
+      const obj = value as Record<string, unknown>;
+      if (insideArrayObject) {
+        for (const field of ['name', 'title'] as const) {
+          const fieldValue = obj[field];
+          if (typeof fieldValue !== 'string') continue;
+          const trimmedField = fieldValue.trim();
+          if (trimmedField.length < 4) continue;
+          if (SENTINEL_NAME_VALUES.has(normalizeForGrounding(trimmedField))) continue;
+          if (!nameIsGrounded(trimmedField)) {
+            issues.push(`${atPath}.${field}: unobserved ${field} ${JSON.stringify(fieldValue)} never appeared on any visited page`);
+          }
+        }
+      }
+      for (const [key, child] of Object.entries(obj)) {
+        walk(child, `${atPath}.${key}`, false);
+      }
+    }
+  };
+
+  walk(data, '$', false);
+  return { grounded: issues.length === 0, issues };
+}
+
 /** Loads a JSON Schema object from an inline JSON string or a file path. */
 export function loadJsonSchema(schemaArg: string): Record<string, unknown> {
   const trimmed = schemaArg.trim();

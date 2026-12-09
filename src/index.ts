@@ -75,6 +75,9 @@ export {
   loadJsonSchema,
   parseStructuredOutput,
   isCollectionSizeOnlyViolation,
+  verifyGroundedOutput,
+  type GroundingCheckResult,
+  type GroundingEvidence,
   type JsonSchemaValidationResult,
 } from './agent/schema.js';
 export * from './types.js';

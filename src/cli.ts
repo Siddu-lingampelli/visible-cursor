@@ -179,6 +179,8 @@ Automation & Integrations:
     [--vision [auto|on|off]] [--schema <json|file>] [--save-flow <flow.json>]
     [--allow-partial-schema] Accept honest partial results (relax minItems/minLength/minimum only;
       never fabricate entries to satisfy a schema — shape errors still fail)
+    [--no-verify-grounding] Disable the runtime grounding verifier (default: on with --schema;
+      unvisited URLs/unobserved items are retried, then flagged as groundingWarnings)
     [--max-steps N] [--provider openai|anthropic|gemini|openrouter|ollama] [--model ...]
   replay <flow.json>            Zero-LLM deterministic replay of a saved flow
     [--vars k=v,...] [--heal] [--mode human|fast] [--headless]
@@ -362,6 +364,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       visionMode,
       schema,
       allowPartialSchema: Boolean(flags['allow-partial-schema']),
+      verifyGrounding: Boolean(flags['no-verify-grounding']) ? false : undefined,
       saveFlowPath,
       provider: typeof flags.provider === 'string' ? (flags.provider as LlmProvider) : undefined,
       model: typeof flags.model === 'string' ? flags.model : undefined,
@@ -378,6 +381,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     const textOut = [
       `\nDone (${result.steps} steps): ${result.summary}`,
       result.partial ? `⚠️ Partial result accepted (--allow-partial-schema): collection-size minimums relaxed. Remaining: ${(result.validationErrors ?? []).join('; ')}` : '',
+      result.groundingWarnings?.length ? `⚠️ Grounding check flagged unverified entries: ${result.groundingWarnings.join('; ')}` : '',
       result.data !== undefined ? `Structured Data:\n${JSON.stringify(result.data, null, 2)}` : '',
       result.flowPath ? `Saved Replay Flow: ${result.flowPath}` : '',
       `Final URL: ${result.finalUrl}`,
