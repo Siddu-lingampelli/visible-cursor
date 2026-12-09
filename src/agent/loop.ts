@@ -37,6 +37,11 @@ export interface AgentRunOptions {
    * Set false (or pass --no-verify-grounding) to disable.
    */
   verifyGrounding?: boolean;
+  /**
+   * Maximum unique observed texts to retain for grounding verification (default: 400).
+   * Increase for long-running sessions on content-heavy sites.
+   */
+  maxObservedTexts?: number;
   saveFlowPath?: string;
   controller?: HumanBrowserController;
   provider?: LlmProvider;
@@ -642,7 +647,8 @@ export async function runAgentTask(
   // Structured outputs are verified against this so fabricated URLs/items cannot slip through.
   const observedUrls = new Set<string>();
   // Deduped + capped: grounding only needs membership tests, and snapshots repeat heavily.
-  const MAX_OBSERVED_TEXTS = 400;
+  // Configurable via --max-observed-texts (default 400).
+  const MAX_OBSERVED_TEXTS = options.maxObservedTexts ?? 400;
   const observedTextSet = new Set<string>();
   let groundingRetryCount = 0;
   const groundingEnabled = options.verifyGrounding !== false && Boolean(options.schema);
@@ -660,9 +666,10 @@ export async function runAgentTask(
   const getObservedTexts = (): string[] => [...observedTextSet];
   // Rejection notes for custom deciders (who have no history channel): queued and
   // prepended to the next observation so the decider actually sees why it was refused.
-  let pendingDeciderNote: string | null = null;
+  // Use an array to preserve multiple retry contexts (e.g., schema + grounding both fail).
+  const pendingDeciderNotes: string[] = [];
   const queueDeciderRetryNote = (note: string): void => {
-    if (customDecider) pendingDeciderNote = note;
+    if (customDecider) pendingDeciderNotes.push(note);
   };
   /** Runs the grounding verifier over an accepted payload; returns issues to surface, if any. */
   const checkGrounding = (parsed: unknown): string[] => {
@@ -711,10 +718,10 @@ export async function runAgentTask(
       if (customDecider) {
         // Surface any queued schema/grounding rejection so programmatic deciders are
         // told why their previous finish attempt was refused (they have no history).
-        const messages: unknown[] = pendingDeciderNote
-          ? [`Previous attempt rejected: ${pendingDeciderNote}`, observationText]
+        const messages: unknown[] = pendingDeciderNotes.length > 0
+          ? [`Previous attempt(s) rejected: ${pendingDeciderNotes.join('; ')}`, observationText]
           : [observationText];
-        pendingDeciderNote = null;
+        pendingDeciderNotes.length = 0;
         return await customDecider(messages, {
           visionAttached: Boolean(screenshotBase64),
           screenshotBase64,

@@ -38,7 +38,8 @@ function readMetadata(session: string): SessionMetadata | null {
 }
 
 async function checkHealth(port: number, retries = 2, token?: string): Promise<boolean> {
-  return (await probeHealth(port, retries, token)) === 'healthy';
+  const result = await probeHealth(port, retries, token);
+  return result === 'healthy' || result === 'auth-rejected';
 }
 
 /**

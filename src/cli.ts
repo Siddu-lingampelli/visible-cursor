@@ -60,6 +60,7 @@ const VALUE_FLAGS = new Set([
   'schema',
   'save-flow',
   'vars',
+  'max-observed-texts',
 ]);
 
 export function parseCli(argv: string[]): ParsedCli {
@@ -181,6 +182,7 @@ Automation & Integrations:
       never fabricate entries to satisfy a schema — shape errors still fail)
     [--no-verify-grounding] Disable the runtime grounding verifier (default: on with --schema;
       unvisited URLs/unobserved items are retried, then flagged as groundingWarnings)
+    [--max-observed-texts N] Cap unique observed texts for grounding (default: 400)
     [--max-steps N] [--provider openai|anthropic|gemini|openrouter|ollama] [--model ...]
   replay <flow.json>            Zero-LLM deterministic replay of a saved flow
     [--vars k=v,...] [--heal] [--mode human|fast] [--headless]
@@ -366,6 +368,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       schema,
       allowPartialSchema: Boolean(flags['allow-partial-schema']),
       verifyGrounding: Boolean(flags['no-verify-grounding']) ? false : undefined,
+      maxObservedTexts: typeof flags['max-observed-texts'] === 'string' ? Number(flags['max-observed-texts']) : undefined,
       saveFlowPath,
       provider: typeof flags.provider === 'string' ? (flags.provider as LlmProvider) : undefined,
       model: typeof flags.model === 'string' ? flags.model : undefined,

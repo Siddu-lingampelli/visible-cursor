@@ -53,19 +53,28 @@ export function mcpBlockedActionMessage(action: string): string {
  * Returns the first blocked action name inside a (possibly nested) batch step list,
  * or null when every step is allowed. Used to close the `browser_exec {action:'batch'}`
  * bypass where unsafe steps hide inside params.steps.
+ * Max depth limited to 50 to prevent stack overflow from malicious/bogus deeply nested batches.
  */
 export function findBlockedBatchAction(
   steps: unknown,
-  config: Pick<McpServerConfig, 'allowEval'> = {}
+  config: Pick<McpServerConfig, 'allowEval'> = {},
+  depth = 0
 ): string | null {
   if (!Array.isArray(steps)) return null;
+  if (depth > 50) return 'batch (nesting depth exceeded)';
   for (const step of steps) {
     if (!step || typeof step !== 'object') continue;
     const action = (step as { action?: unknown }).action;
     if (typeof action !== 'string') continue;
     if (!isMcpActionAllowed(action, config)) return action;
     if (action === 'batch') {
-      const nested = findBlockedBatchAction((step as { args?: { steps?: unknown }; params?: { steps?: unknown } }).args?.steps ?? (step as { params?: { steps?: unknown } }).params?.steps, config);
+      // Daemon batch handler only reads args.steps, not params.steps.
+      // Check args.steps only for consistency with daemon behavior.
+      const nested = findBlockedBatchAction(
+        (step as { args?: { steps?: unknown } }).args?.steps,
+        config,
+        depth + 1
+      );
       if (nested) return nested;
     }
   }

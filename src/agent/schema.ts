@@ -198,6 +198,17 @@ function normalizeUrlForGrounding(raw: string): string | null {
   }
 }
 
+/** Normalized URL without query string for loose matching fallback. */
+function normalizeUrlWithoutQuery(raw: string): string | null {
+  try {
+    const u = new URL(raw);
+    const pathname = u.pathname.replace(/\/+$/, '') || '/';
+    return `${u.origin}${pathname}`;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Verifies that structured output is grounded in pages actually visited/observed during the run.
  *
@@ -234,10 +245,17 @@ export function verifyGroundedOutput(data: unknown, evidence: GroundingEvidence)
 
   const urlIsGrounded = (value: string): boolean => {
     const normalized = normalizeUrlForGrounding(value);
+    const normalizedNoQuery = normalizeUrlWithoutQuery(value);
     if (normalized && visitedNormalized.has(normalized)) return true;
     // Exact (full-string) presence in observed text only — no substring shortcuts.
     if (observedJoined.includes(value.toLowerCase())) return true;
-    if (normalized && observedLines.some((line) => line === normalized.toLowerCase())) return true;
+    // Also accept if the full normalized URL appears as a substring in any observed text block
+    // (page snapshots rarely have URLs as standalone lines; they're embedded in paragraphs).
+    if (normalized && observedLower.some((t) => t.includes(normalized.toLowerCase()))) return true;
+    // Fallback: if visited URL and output URL share the same origin+path but differ in query
+    // params (e.g., tracking params), treat as grounded. This handles the sharp edge where
+    // output URLs may not include query strings present in visited URLs.
+    if (normalizedNoQuery && [...visitedNormalized].some((v) => normalizeUrlWithoutQuery(v) === normalizedNoQuery)) return true;
     return false;
   };
 
@@ -246,10 +264,11 @@ export function verifyGroundedOutput(data: unknown, evidence: GroundingEvidence)
     if (observedJoined.includes(needle)) return true;
     const tokens = needle.split(/[^a-z0-9]+/).filter((t) => t.length >= 4);
     if (tokens.length >= 2) {
-      // Distinctive tokens must co-occur within a single observed line (not scattered
-      // across unrelated listings in the joined corpus).
+      // Distinctive tokens must co-occur within a single observed text BLOCK
+      // (not scattered across unrelated listings). Page snapshots often break
+      // entity names across lines, so check per-block not per-line.
       const distinctive = [...tokens].sort((a, b) => b.length - a.length).slice(0, 3);
-      if (observedLines.some((line) => distinctive.every((t) => line.includes(t)))) return true;
+      if (observedLower.some((t) => distinctive.every((tok) => t.includes(tok)))) return true;
     }
     return false;
   };
@@ -282,13 +301,16 @@ export function verifyGroundedOutput(data: unknown, evidence: GroundingEvidence)
     }
     if (value !== null && typeof value === 'object') {
       const obj = value as Record<string, unknown>;
-      // Check entity fields at the root, on array elements, and on nested entity objects
-      // (context propagates through plain-object fields instead of resetting).
-      if (isRootOrArrayItem || 'name' in obj || 'title' in obj || 'Name' in obj || 'Title' in obj) {
+      // Check entity fields at the root and on array elements.
+      // Also check nested objects that themselves have name/title (they're likely entity objects).
+      // Do NOT propagate isRootOrArrayItem through arbitrary plain-object fields — only
+      // array items and the root should trigger entity checking on their children.
+      const isEntityContext = isRootOrArrayItem || 'name' in obj || 'title' in obj || 'Name' in obj || 'Title' in obj;
+      if (isEntityContext) {
         checkEntityFields(obj, atPath);
       }
       for (const [key, child] of Object.entries(obj)) {
-        walk(child, `${atPath}.${key}`, isRootOrArrayItem);
+        walk(child, `${atPath}.${key}`, false);
       }
     }
   };

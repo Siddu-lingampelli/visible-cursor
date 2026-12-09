@@ -37,7 +37,12 @@ function parseCliArgs(argv: string[]): Record<string, string | boolean> {
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: DaemonResponse): void {
-  if (res.destroyed || res.writableEnded) return;
+  if (res.destroyed || res.writableEnded) {
+    // Second sendJson call on same response — log and ignore to avoid
+    // silent double-response that would hang the client.
+    console.error('[daemon] sendJson called after response already sent; ignoring');
+    return;
+  }
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(body));
 }
@@ -549,8 +554,19 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
     }
     const url = req.url ?? '/';
 
+    // Wrapper to ensure handler can't call sendJson twice (would hang client)
+    let responseSent = false;
+    const safeSend = (status: number, body: DaemonResponse) => {
+      if (responseSent) {
+        console.error('[daemon] Handler attempted to send response twice; ignoring');
+        return;
+      }
+      responseSent = true;
+      sendJson(res, status, body);
+    };
+
     if (req.method === 'GET' && url === '/health') {
-      sendJson(res, 200, {
+      safeSend(200, {
         ok: true,
         data: {
           session,
@@ -569,7 +585,7 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
         const body = JSON.parse(raw) as ActionRequest;
 
         if (body.action === 'close') {
-          sendJson(res, 200, { ok: true, data: { closed: true, session } });
+          safeSend(200, { ok: true, data: { closed: true, session } });
           setTimeout(() => void cleanupAndExit(0), 25);
           return;
         }
@@ -581,16 +597,16 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
           );
         });
 
-        sendJson(res, 200, { ok: true, data: result });
+        safeSend(200, { ok: true, data: result });
       } catch (err) {
         const status = (err as { status?: number }).status;
         const message = err instanceof Error ? err.message : String(err);
-        sendJson(res, status === 413 ? 413 : 400, { ok: false, error: message });
+        safeSend(status === 413 ? 413 : 400, { ok: false, error: message });
       }
       return;
     }
 
-    sendJson(res, 404, { ok: false, error: 'Not found' });
+    safeSend(404, { ok: false, error: 'Not found' });
   }
 
   await new Promise<void>((resolve, reject) => {
