@@ -414,7 +414,11 @@ Rules:
 - Snapshot elements (@e1, @e2, ...) show clickable/input controls only. Whenever you open an item/place/article and need non-clickable details (such as phone numbers, ratings, addresses, hours, or prices), call browser_read right away — do NOT click unrelated UI buttons like "Collapse side panel".
 - For list+detail apps (like Google Maps), browser_scroll automatically scrolls the active results feed so you can inspect more items (or pass target: "css:[role='feed']").
 - When asked to collect N items (e.g. top 10 clinics with contact info), open each item (or scroll the list), call browser_read to gather its details, keep track of what you collected, and only call finish_task once you have gathered all requested items or reached the end of results.
-- GROUNDING (overrides any schema-size pressure): NEVER fabricate, guess, or pad entries to satisfy a schema's minItems / minLength / minimum. If the live page cannot supply enough genuinely observed items — e.g. a signed-out "limited view" that caps scrolling/results — return ONLY the items you actually observed via browser_read/snapshot, keep every field exactly as seen, preserve the schema's shape (types, required properties, enums), and clearly state in the finish summary that the site limited the results and fewer items were available. A schema validation retry will relax collection-size minimums for partial results; inventing data to pass minItems is a failure, not a completion.`;
+- GROUNDING (overrides any schema-size pressure): NEVER fabricate, guess, or pad entries to satisfy a schema's minItems / minLength / minimum. If the live page cannot supply enough genuinely observed items — e.g. a signed-out "limited view" that caps scrolling/results — return ONLY the items you actually observed via browser_read/snapshot, keep every field exactly as seen, preserve the schema's shape (types, required properties, enums), and clearly state in the finish summary that the site limited the results and fewer items were available. Inventing data to pass minItems is a failure, not a completion.`;
+
+/** Extra grounding line appended only when partial-schema relaxation is enabled. */
+const PARTIAL_SCHEMA_PROMPT_LINE =
+  ' A schema validation retry may relax collection-size minimums (minItems/minLength/minimum) to accept an honest partial result — still return only genuinely observed items, never padded ones.';
 
 async function fetchLlmWithRetry(
   url: string,
@@ -485,7 +489,8 @@ async function callOpenAiCompatible(
 
 async function callAnthropic(
   cfg: ProviderConfig,
-  messages: Array<{ role: 'user' | 'assistant'; content: unknown }>
+  messages: Array<{ role: 'user' | 'assistant'; content: unknown }>,
+  systemPrompt: string = SYSTEM_PROMPT
 ): Promise<AgentTurnDecision> {
   const res = await fetchLlmWithRetry(`${cfg.baseUrl}/v1/messages`, {
     method: 'POST',
@@ -497,7 +502,7 @@ async function callAnthropic(
     body: JSON.stringify({
       model: cfg.model,
       max_tokens: 1024,
-      system: SYSTEM_PROMPT,
+      system: systemPrompt,
       messages,
       tools: TOOL_DEFINITIONS.map((t) => ({
         name: t.name,
@@ -604,8 +609,12 @@ export async function runAgentTask(
     ? `\n\nSTRUCTURED OUTPUT REQUIREMENT:\nBefore finishing, you MUST validate and return JSON matching this JSON Schema in finish_task.data_json (as a valid JSON string) or as raw JSON in summary:\n${JSON.stringify(options.schema, null, 2)}\nANTI-HALLUCINATION: Include ONLY entries you genuinely observed on the page (browser_read/snapshot). NEVER invent, guess, or pad items to reach minItems/minLength/minimum. If the site limits results (e.g. signed-out limited view), return fewer items with the schema's shape intact and say so in the summary — partial-but-honest beats fabricated-but-valid.`
     : '';
 
+  // The "retry may relax collection-size minimums" line is only truthful (and only included)
+  // when --allow-partial-schema is on; the default strict mode must not promise relaxation.
+  const effectiveSystemPrompt = `${SYSTEM_PROMPT}${options.allowPartialSchema ? PARTIAL_SCHEMA_PROMPT_LINE : ''}`;
+
   const openAiHistory: Array<Record<string, unknown>> = [
-    { role: 'system', content: `${SYSTEM_PROMPT}${schemaPromptSuffix}` },
+    { role: 'system', content: `${effectiveSystemPrompt}${schemaPromptSuffix}` },
   ];
   const anthropicHistory: Array<{ role: 'user' | 'assistant'; content: unknown }> = [];
 
@@ -679,7 +688,7 @@ export async function runAgentTask(
         }
         anthropicHistory.push({ role: 'user', content });
         try {
-          const dec = await callAnthropic(providerCfg!, anthropicHistory);
+          const dec = await callAnthropic(providerCfg!, anthropicHistory, effectiveSystemPrompt);
           const assistantBlocks: Array<Record<string, unknown>> = [];
           if (dec.text) assistantBlocks.push({ type: 'text', text: dec.text });
           for (const tc of dec.toolCalls) {
@@ -692,7 +701,7 @@ export async function runAgentTask(
             visionDisabled = true;
             anthropicHistory.pop();
             anthropicHistory.push({ role: 'user', content: [{ type: 'text', text: observationText }] });
-            const dec = await callAnthropic(providerCfg!, anthropicHistory);
+            const dec = await callAnthropic(providerCfg!, anthropicHistory, effectiveSystemPrompt);
             const assistantBlocks: Array<Record<string, unknown>> = [];
             if (dec.text) assistantBlocks.push({ type: 'text', text: dec.text });
             for (const tc of dec.toolCalls) {
@@ -799,7 +808,13 @@ export async function runAgentTask(
           steps: stepsExecuted,
           finalUrl,
           flowPath,
-          ...(validation.valid ? {} : { partial: Boolean(options.allowPartialSchema), validationErrors: validation.errors }),
+          // Only flag `partial` for genuinely relaxed collection-size minimums (shape errors
+          // and unparseable JSON are never "partial"); still surface the errors for diagnosis.
+          ...(!validation.valid && parsed !== undefined && isCollectionSizeOnlyViolation(validation.errors)
+            ? { partial: Boolean(options.allowPartialSchema), validationErrors: validation.errors }
+            : !validation.valid
+              ? { validationErrors: validation.errors }
+              : {}),
         };
       }
       const flowPath = persistFlowIfRequested();
