@@ -72,6 +72,7 @@ export {
   validateJsonSchema,
   loadJsonSchema,
   parseStructuredOutput,
+  isCollectionSizeOnlyViolation,
   type JsonSchemaValidationResult,
 } from './agent/schema.js';
 export * from './types.js';

@@ -699,10 +699,12 @@ export async function extractReadableText(
           return r.width > 20 && r.height > 20;
         };
 
-        const article = document.querySelector('article');
+        // Catalog/list pages (e.g. books.toscrape.com) render one <article> per card, so
+        // querySelector('article') would keep only the first card. Keep every visible article.
+        const visibleArticles = Array.from(document.querySelectorAll('article')).filter(isVisible);
         let roots = [];
-        if (article && isVisible(article)) {
-          roots = [article];
+        if (visibleArticles.length > 0) {
+          roots = visibleArticles;
         } else {
           const mains = Array.from(document.querySelectorAll('main, [role="main"]')).filter(isVisible);
           // On split-pane apps (like Google Maps), put the newly opened detail pane (further right) first

@@ -175,6 +175,8 @@ State, Network, Security & Debugging:
 Automation & Integrations:
   run "<goal>"                  Autonomous AI agent loop driving Chrome
     [--vision [auto|on|off]] [--schema <json|file>] [--save-flow <flow.json>]
+    [--allow-partial-schema] Accept honest partial results (relax minItems/minLength/minimum only;
+      never fabricate entries to satisfy a schema — shape errors still fail)
     [--max-steps N] [--provider openai|anthropic|gemini|openrouter|ollama] [--model ...]
   replay <flow.json>            Zero-LLM deterministic replay of a saved flow
     [--vars k=v,...] [--heal] [--mode human|fast] [--headless]
@@ -266,7 +268,7 @@ async function runDemo(daemon: DaemonClient, daemonOpts: EnsureDaemonOptions, sp
     await daemon.call('wait', { ms: 400 }, daemonOpts);
     await daemon.call('type', { target: 'Search input', text: 'visible human cursor in chrome', submit: true, speed }, daemonOpts);
     await daemon.call('wait', { ms: 600 }, daemonOpts);
-    await daemon.call('scroll', { direction: 'down', amount: 720, speed }, daemonOpts);
+    await daemon.call('scroll', { direction: 'down', amount: 1600, speed }, daemonOpts);
     await daemon.call('wait', { ms: 350 }, daemonOpts);
     await daemon.call('click', { target: 'Confirm Action', speed }, daemonOpts);
     await daemon.call('wait', { ms: 900 }, daemonOpts);
@@ -353,6 +355,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       maxSteps: typeof flags['max-steps'] === 'string' ? Number(flags['max-steps']) : undefined,
       visionMode,
       schema,
+      allowPartialSchema: Boolean(flags['allow-partial-schema']),
       saveFlowPath,
       provider: typeof flags.provider === 'string' ? (flags.provider as LlmProvider) : undefined,
       model: typeof flags.model === 'string' ? flags.model : undefined,
@@ -368,6 +371,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     });
     const textOut = [
       `\nDone (${result.steps} steps): ${result.summary}`,
+      result.partial ? `⚠️ Partial result accepted (--allow-partial-schema): collection-size minimums relaxed. Remaining: ${(result.validationErrors ?? []).join('; ')}` : '',
       result.data !== undefined ? `Structured Data:\n${JSON.stringify(result.data, null, 2)}` : '',
       result.flowPath ? `Saved Replay Flow: ${result.flowPath}` : '',
       `Final URL: ${result.finalUrl}`,

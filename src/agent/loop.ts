@@ -11,7 +11,7 @@ import type {
   VisionMode,
 } from '../types.js';
 import { saveRecordedFlow } from './replay.js';
-import { parseStructuredOutput, validateJsonSchema } from './schema.js';
+import { isCollectionSizeOnlyViolation, parseStructuredOutput, validateJsonSchema } from './schema.js';
 
 export type LlmProvider = 'openai' | 'anthropic' | 'gemini' | 'openrouter' | 'ollama';
 
@@ -22,6 +22,15 @@ export interface AgentRunOptions {
   vision?: boolean | VisionMode;
   visionMode?: VisionMode;
   schema?: Record<string, unknown>;
+  /**
+   * When the schema cannot be satisfied from genuinely observed page content, relax ONLY
+   * collection-size constraints (minItems/minLength/minimum) instead of forcing the model
+   * to fabricate entries. Defaults to false (strict) — enable for limited-view sites
+   * (e.g. signed-out Google Maps). Retries still validate against strict shape (types,
+   * required properties, enum) but collection-size minimums are dropped on the final
+   * accepted output, and the result is flagged via AgentRunResult.partial.
+   */
+  allowPartialSchema?: boolean;
   saveFlowPath?: string;
   controller?: HumanBrowserController;
   provider?: LlmProvider;
@@ -41,6 +50,10 @@ export interface AgentRunResult {
   steps: number;
   finalUrl: string;
   flowPath?: string;
+  /** True when schema collection-size minimums were relaxed to accept a partial result (allowPartialSchema). */
+  partial?: boolean;
+  /** Schema validation errors remaining on an accepted partial result (empty when fully valid). */
+  validationErrors?: string[];
 }
 
 export interface AgentToolCall {
@@ -400,7 +413,8 @@ Rules:
 - To open a site and search inside its search bar (like Amazon, Google Maps, YouTube, Wikipedia), call browser_search with both "url" (e.g. "https://www.google.com/maps" or "https://www.amazon.in") and plain keywords in "query". Do NOT pass a URL into "query".
 - Snapshot elements (@e1, @e2, ...) show clickable/input controls only. Whenever you open an item/place/article and need non-clickable details (such as phone numbers, ratings, addresses, hours, or prices), call browser_read right away — do NOT click unrelated UI buttons like "Collapse side panel".
 - For list+detail apps (like Google Maps), browser_scroll automatically scrolls the active results feed so you can inspect more items (or pass target: "css:[role='feed']").
-- When asked to collect N items (e.g. top 10 clinics with contact info), open each item (or scroll the list), call browser_read to gather its details, keep track of what you collected, and only call finish_task once you have gathered all requested items or reached the end of results.`;
+- When asked to collect N items (e.g. top 10 clinics with contact info), open each item (or scroll the list), call browser_read to gather its details, keep track of what you collected, and only call finish_task once you have gathered all requested items or reached the end of results.
+- GROUNDING (overrides any schema-size pressure): NEVER fabricate, guess, or pad entries to satisfy a schema's minItems / minLength / minimum. If the live page cannot supply enough genuinely observed items — e.g. a signed-out "limited view" that caps scrolling/results — return ONLY the items you actually observed via browser_read/snapshot, keep every field exactly as seen, preserve the schema's shape (types, required properties, enums), and clearly state in the finish summary that the site limited the results and fewer items were available. A schema validation retry will relax collection-size minimums for partial results; inventing data to pass minItems is a failure, not a completion.`;
 
 async function fetchLlmWithRetry(
   url: string,
@@ -587,7 +601,7 @@ export async function runAgentTask(
   const providerCfg = customDecider ? null : resolveProviderConfig(options);
 
   const schemaPromptSuffix = options.schema
-    ? `\n\nSTRUCTURED OUTPUT REQUIREMENT:\nBefore finishing, you MUST validate and return JSON matching this JSON Schema in finish_task.data_json (as a valid JSON string) or as raw JSON in summary:\n${JSON.stringify(options.schema, null, 2)}`
+    ? `\n\nSTRUCTURED OUTPUT REQUIREMENT:\nBefore finishing, you MUST validate and return JSON matching this JSON Schema in finish_task.data_json (as a valid JSON string) or as raw JSON in summary:\n${JSON.stringify(options.schema, null, 2)}\nANTI-HALLUCINATION: Include ONLY entries you genuinely observed on the page (browser_read/snapshot). NEVER invent, guess, or pad items to reach minItems/minLength/minimum. If the site limits results (e.g. signed-out limited view), return fewer items with the schema's shape intact and say so in the summary — partial-but-honest beats fabricated-but-valid.`
     : '';
 
   const openAiHistory: Array<Record<string, unknown>> = [
@@ -602,6 +616,10 @@ export async function runAgentTask(
   let lastStepFailed = false;
   let startUrlCaptured: string | undefined;
   const recordedSteps: RecordedFlowStep[] = [];
+  // Schema-pressure guardrails: count retries that fail ONLY on collection-size minimums.
+  // When allowPartialSchema is on, the second such retry accepts the honest partial result
+  // (shape still enforced) instead of trapping the model into fabricating entries.
+  let collectionSizeRetryCount = 0;
 
   const persistFlowIfRequested = (): string | undefined => {
     if (!options.saveFlowPath || recordedSteps.length === 0) return undefined;
@@ -747,8 +765,26 @@ export async function runAgentTask(
           ? { valid: false, errors: ['Expected JSON output matching the requested schema.'] }
           : validateJsonSchema(parsed, options.schema);
         if (!validation.valid && step < maxSteps) {
+          // Schema-pressure guardrail: if the ONLY violations are collection-size minimums
+          // and partial results are allowed, accept the honest partial after one retry
+          // instead of pressuring the model to fabricate entries it never observed.
+          if (options.allowPartialSchema && parsed !== undefined && isCollectionSizeOnlyViolation(validation.errors)) {
+            collectionSizeRetryCount++;
+            if (collectionSizeRetryCount >= 2) {
+              const flowPath = persistFlowIfRequested();
+              return {
+                summary: decision.text ?? 'Completed without additional actions.',
+                data: parsed,
+                steps: stepsExecuted,
+                finalUrl,
+                flowPath,
+                partial: true,
+                validationErrors: validation.errors,
+              };
+            }
+          }
           lastStepFailed = true;
-          const retryNote = `Schema validation failed: ${validation.errors.join('; ')}. Please call finish_task with valid JSON in data_json.`;
+          const retryNote = `Schema validation failed: ${validation.errors.join('; ')}. Please call finish_task with valid JSON in data_json. NEVER fabricate entries to satisfy minItems/minLength — if the site limited results, return only genuinely observed items and state that in the summary.`;
           if (providerCfg?.provider === 'anthropic') {
             anthropicHistory.push({ role: 'user', content: retryNote });
           } else if (!customDecider) {
@@ -763,6 +799,7 @@ export async function runAgentTask(
           steps: stepsExecuted,
           finalUrl,
           flowPath,
+          ...(validation.valid ? {} : { partial: Boolean(options.allowPartialSchema), validationErrors: validation.errors }),
         };
       }
       const flowPath = persistFlowIfRequested();
@@ -789,8 +826,19 @@ export async function runAgentTask(
             ? { valid: false, errors: ['Expected valid JSON in data_json or summary matching the requested schema.'] }
             : validateJsonSchema(parsed, options.schema);
 
+          // Schema-pressure guardrail (finish_task path): when the ONLY violations are
+          // collection-size minimums and partial results are allowed, accept after retries
+          // are exhausted instead of forcing fabrication. Shape errors still retry/throw.
+          if (!validation.valid && options.allowPartialSchema && parsed !== undefined && isCollectionSizeOnlyViolation(validation.errors)) {
+            collectionSizeRetryCount++;
+            if (collectionSizeRetryCount >= 2 || step >= maxSteps) {
+              const flowPath = persistFlowIfRequested();
+              return { summary, data: parsed, steps: stepsExecuted, finalUrl, flowPath, partial: true, validationErrors: validation.errors };
+            }
+          }
+
           if (!validation.valid) {
-            const errMsg = `Schema validation failed: ${validation.errors.join('; ')}. Call finish_task again with corrected data_json.`;
+            const errMsg = `Schema validation failed: ${validation.errors.join('; ')}. Call finish_task again with corrected data_json. NEVER fabricate entries to satisfy minItems — return only observed items and note any site limitation in the summary.`;
             turnHadError = true;
             if (step < maxSteps) {
               if (providerCfg?.provider === 'anthropic') {

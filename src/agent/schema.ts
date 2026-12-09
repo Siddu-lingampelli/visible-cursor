@@ -150,6 +150,26 @@ export function validateJsonSchema(
   return { valid: errors.length === 0, errors };
 }
 
+/**
+ * True when every validation error is a collection-size minimum (minItems / minLength /
+ * numeric `minimum`). These are the constraints that, under schema pressure on a limited-view
+ * site (e.g. signed-out Google Maps), push the model to fabricate entries — shape violations
+ * (type, required, enum, max*) are NOT relaxed by this helper.
+ */
+export function isCollectionSizeOnlyViolation(errors: string[]): boolean {
+  return errors.some(
+    (e) =>
+      e.includes('minItems') ||
+      e.includes('minLength') ||
+      /< minimum \d/.test(e)
+  ) && errors.every(
+    (e) =>
+      e.includes('minItems') ||
+      e.includes('minLength') ||
+      /< minimum \d/.test(e)
+  );
+}
+
 /** Loads a JSON Schema object from an inline JSON string or a file path. */
 export function loadJsonSchema(schemaArg: string): Record<string, unknown> {
   const trimmed = schemaArg.trim();
