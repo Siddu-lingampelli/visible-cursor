@@ -194,6 +194,61 @@ export interface RecordingResult {
   framesDir: string;
 }
 
+/** Input execution mode: 'human' renders visible curved Bezier motion + typed cadence; 'fast' dispatches instant CDP actions. */
+export type InputMode = 'human' | 'fast';
+
+/** Vision escalation strategy for autonomous `run`: 'auto' escalates only on sparse AX trees or failed steps. */
+export type VisionMode = 'auto' | 'on' | 'off';
+
+/** MCP tool exposure profile. */
+export type McpMode = 'compact' | 'single' | 'full';
+
+/** Single step in a deterministic recorded browser flow. */
+export interface RecordedFlowStep {
+  tool: string;
+  args: Record<string, unknown>;
+  recordedUrl?: string;
+  urlBefore?: string;
+  targetHint?: {
+    ref?: string;
+    role?: string;
+    name?: string;
+  };
+}
+
+/** Deterministic action sequence recorded from a successful agent run (`cbh replay`). */
+export interface RecordedFlow {
+  version: 1;
+  goal: string;
+  createdAt: string;
+  startUrl?: string;
+  variables?: string[];
+  steps: RecordedFlowStep[];
+}
+
+/** Options for Human-in-the-Loop handoff (`wait_for_human`). */
+export interface HumanHandoffOptions {
+  prompt?: string;
+  waitForText?: string;
+  waitForSelector?: string;
+  resumeOnUrlChange?: boolean;
+  timeoutMs?: number;
+}
+
+export interface HumanHandoffResult {
+  resumedBy: 'button' | 'url_change' | 'text' | 'selector';
+  elapsedMs: number;
+  url: string;
+  title: string;
+}
+
+/** Single item in a multi-step `browser_batch` execution request. */
+export interface BatchStep {
+  action: string;
+  args?: Record<string, unknown>;
+  params?: Record<string, unknown>;
+}
+
 /** Persisted metadata for a running cursor-browser-human daemon session. */
 export interface SessionMetadata {
   session: string;
@@ -204,6 +259,8 @@ export interface SessionMetadata {
   chromePath: string;
   userDataDir: string;
   ownedBrowser: boolean;
+  headless?: boolean;
+  mode?: InputMode;
   speed: number;
   createdAt: string;
 }

@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { runAgentTask } from '../agent/loop.js';
+import {
+  loadRecordedFlow,
+  pickReplayTarget,
+  substituteTemplateVars,
+} from '../agent/replay.js';
+import { parseStructuredOutput, validateJsonSchema } from '../agent/schema.js';
 import {
   checkUrlSecurity,
   decryptVaultData,
@@ -14,6 +23,7 @@ import {
   matchSnapshotElement,
 } from '../browser/snapshot.js';
 import { parseCli } from '../cli.js';
+import { createMcpServer } from '../mcp/server.js';
 import {
   computeFittsDurationMs,
   createPrng,
@@ -192,4 +202,185 @@ test('encryptVaultData and decryptVaultData roundtrip AES-256-GCM envelopes', ()
   const restored = decryptVaultData<typeof payload>(env, 'strong-passphrase');
   assert.deepEqual(restored, payload);
   assert.throws(() => decryptVaultData(env, 'wrong-passphrase'));
+});
+
+test('validateJsonSchema and parseStructuredOutput enforce typed schema constraints', () => {
+  const schema = {
+    type: 'object',
+    required: ['items', 'count'],
+    properties: {
+      count: { type: 'integer', minimum: 1 },
+      items: {
+        type: 'array',
+        minItems: 1,
+        items: {
+          type: 'object',
+          required: ['name', 'rating'],
+          properties: {
+            name: { type: 'string', minLength: 1 },
+            rating: { type: 'number', minimum: 0, maximum: 5 },
+          },
+        },
+      },
+    },
+  };
+
+  const good = parseStructuredOutput(undefined, '```json\n{"count":1,"items":[{"name":"Clinic","rating":4.8}]}\n```');
+  assert.equal(validateJsonSchema(good, schema).valid, true);
+
+  const bad = { count: 0, items: [] };
+  const res = validateJsonSchema(bad, schema);
+  assert.equal(res.valid, false);
+  assert.ok(res.errors.some((e) => e.includes('minimum')));
+  assert.ok(res.errors.some((e) => e.includes('minItems')));
+});
+
+test('substituteTemplateVars replaces variables and pickReplayTarget tracks shifted refs', () => {
+  const flow = {
+    version: 1 as const,
+    goal: 'Search city',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    steps: [
+      {
+        tool: 'browser_type',
+        args: { target: '@e9', text: '{{city}} clinics', submit: true },
+        targetHint: { ref: '@e9', role: 'searchbox', name: 'Search Google Maps' },
+      },
+    ],
+  };
+
+  const resolved = substituteTemplateVars(flow, { city: 'Kukatpally' });
+  assert.equal(resolved.steps[0].args.text, 'Kukatpally clinics');
+  assert.throws(() => substituteTemplateVars(flow, {}), /Missing replay template variable.*city/);
+
+  const liveSnap = {
+    url: 'https://maps.google.com',
+    title: 'Maps',
+    elements: [
+      { ref: '@e1', role: 'button', name: 'Menu', backendDOMNodeId: 10 },
+      { ref: '@e3', role: 'searchbox', name: 'Search Google Maps', backendDOMNodeId: 11 },
+    ],
+    text: '',
+  };
+  assert.equal(pickReplayTarget(liveSnap, '@e9', flow.steps[0].targetHint), '@e3');
+});
+
+test('runAgentTask auto-escalates vision on errors/sparse pages, enforces schema, and records flow', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cbh-loop-'));
+  const flowPath = path.join(tmpDir, 'flow.json');
+  const visionFlags: boolean[] = [];
+  let turn = 0;
+
+  try {
+    const result = await runAgentTask(
+      {
+        goal: 'Extract site title',
+        maxSteps: 6,
+        visionMode: 'auto',
+        saveFlowPath: flowPath,
+        schema: {
+          type: 'object',
+          required: ['title'],
+          properties: { title: { type: 'string', minLength: 2 } },
+        },
+      },
+      {
+        async callAction<T>(action: string) {
+          if (action === 'snapshot') {
+            return {
+              url: 'https://example.com',
+              title: 'Example',
+              elements: [
+                { ref: '@e1', role: 'button', name: 'One', backendDOMNodeId: 1 },
+                { ref: '@e2', role: 'button', name: 'Two', backendDOMNodeId: 2 },
+                { ref: '@e3', role: 'button', name: 'Three', backendDOMNodeId: 3 },
+                { ref: '@e4', role: 'button', name: 'Four', backendDOMNodeId: 4 },
+              ],
+              text: 'URL: https://example.com',
+            } as unknown as T;
+          }
+          if (action === 'screenshot') {
+            return { base64: 'AAA' } as unknown as T;
+          }
+          if (action === 'click') {
+            throw new Error('Click blocked');
+          }
+          return { url: 'https://example.com', title: 'Example Domain' } as unknown as T;
+        },
+      },
+      async (_msgs, meta) => {
+        visionFlags.push(Boolean(meta?.visionAttached));
+        turn++;
+        if (turn === 1) {
+          // Turn 1: rich AX tree (4 elements) & no prior failure -> DOM-only (visionAttached === false)
+          return { toolCalls: [{ id: '1', name: 'browser_click', args: { target: '@e1' } }] };
+        }
+        if (turn === 2) {
+          // Turn 2: after previous failure -> visionAttached === true; open succeeded
+          return { toolCalls: [{ id: '2', name: 'browser_open', args: { url: 'https://example.com' } }] };
+        }
+        if (turn === 3) {
+          // Turn 3: invalid finish_task schema triggers retry
+          return { toolCalls: [{ id: '3', name: 'finish_task', args: { summary: 'bad' } }] };
+        }
+        return {
+          toolCalls: [
+            {
+              id: '4',
+              name: 'finish_task',
+              args: { summary: 'Done', data_json: JSON.stringify({ title: 'Example Domain' }) },
+            },
+          ],
+        };
+      }
+    );
+
+    assert.equal(visionFlags[0], false);
+    assert.equal(visionFlags[1], true);
+    assert.deepEqual(result.data, { title: 'Example Domain' });
+    assert.equal(result.flowPath, flowPath);
+
+    const saved = loadRecordedFlow(flowPath);
+    assert.equal(saved.steps.length, 1);
+    assert.equal(saved.steps[0].tool, 'browser_open');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('parseCli and createMcpServer support dual mode, compact MCP, and flow flags', () => {
+  const parsedRun = parseCli([
+    'run',
+    '--vision',
+    'Please open example',
+    '--headless',
+    '--mode',
+    'fast',
+    '--save-flow',
+    'flow.json',
+  ]);
+  assert.equal(parsedRun.command, 'run');
+  assert.deepEqual(parsedRun.positionals, ['Please open example']);
+  assert.equal(parsedRun.flags.vision, true);
+  assert.equal(parsedRun.flags.headless, true);
+  assert.equal(parsedRun.flags.mode, 'fast');
+  assert.equal(parsedRun.flags['save-flow'], 'flow.json');
+
+  const compact = createMcpServer({ mcpMode: 'compact' });
+  assert.equal(compact.mode, 'compact');
+  assert.deepEqual(compact.tools, [
+    'browser_exec',
+    'browser_batch',
+    'browser_snapshot',
+    'browser_screenshot',
+    'browser_close',
+  ]);
+
+  const single = createMcpServer({ mcpMode: 'single' });
+  assert.deepEqual(single.tools, ['browser_exec']);
+
+  const full = createMcpServer({ mcpMode: 'full' });
+  assert.ok(full.tools.includes('browser_batch'));
+  assert.ok(full.tools.includes('browser_wait_for_human'));
+  assert.equal(new Set(full.tools).size, full.tools.length);
 });

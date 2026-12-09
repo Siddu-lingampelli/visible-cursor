@@ -2,7 +2,15 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { HumanBrowserController, type SearchEngine } from '../browser/controller.js';
-import type { BrowserCookie, DaemonResponse, SecurityPolicy, SemanticLocatorBy, SessionMetadata } from '../types.js';
+import type {
+  BatchStep,
+  BrowserCookie,
+  DaemonResponse,
+  InputMode,
+  SecurityPolicy,
+  SemanticLocatorBy,
+  SessionMetadata,
+} from '../types.js';
 import { getProfileDirPath, getSessionFilePath, sanitizeSessionName } from './paths.js';
 
 interface ActionRequest {
@@ -40,10 +48,10 @@ async function readBody(req: http.IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-async function dispatchAction(
+export async function dispatchControllerAction(
   controller: HumanBrowserController,
   action: string,
-  args: Record<string, unknown>
+  args: Record<string, unknown> = {}
 ): Promise<Record<string, unknown>> {
   const speed = typeof args.speed === 'number' ? args.speed : undefined;
   const seed = typeof args.seed === 'number' ? args.seed : undefined;
@@ -341,10 +349,52 @@ async function dispatchAction(
         idle: Boolean(args.idle),
         timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
       });
+    case 'waitForHuman':
+      return (await controller.waitForHuman({
+        prompt: typeof args.prompt === 'string' ? args.prompt : undefined,
+        timeoutMs: typeof args.timeoutMs === 'number' ? args.timeoutMs : undefined,
+        waitForText: typeof args.waitForText === 'string' ? args.waitForText : undefined,
+        waitForSelector:
+          typeof args.waitForSelector === 'string' ? args.waitForSelector : undefined,
+        resumeOnUrlChange: args.resumeOnUrlChange !== false,
+      })) as unknown as Record<string, unknown>;
+    case 'batch': {
+      const steps = Array.isArray(args.steps) ? (args.steps as BatchStep[]) : [];
+      const stopOnError = args.stopOnError !== false;
+      const results: Array<{
+        index: number;
+        action: string;
+        ok: boolean;
+        data?: Record<string, unknown>;
+        error?: string;
+      }> = [];
+      for (let i = 0; i < steps.length; i++) {
+        const s = steps[i];
+        if (!s || typeof s.action !== 'string') {
+          const msg = `Batch step ${i} is missing "action".`;
+          results.push({ index: i, action: '', ok: false, error: msg });
+          if (stopOnError) throw new Error(msg);
+          continue;
+        }
+        try {
+          const data = await dispatchControllerAction(controller, s.action, s.args ?? s.params ?? {});
+          results.push({ index: i, action: s.action, ok: true, data });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          results.push({ index: i, action: s.action, ok: false, error: msg });
+          if (stopOnError) {
+            throw new Error(`Batch failed at step ${i} (${s.action}): ${msg}`);
+          }
+        }
+      }
+      return { executed: results.length, results };
+    }
     case 'setSpeed':
       return { speed: controller.setSpeed(Number(args.speed ?? 1.0)) };
+    case 'setMode':
+      return controller.setMode(args.mode === 'fast' ? 'fast' : 'human') as unknown as Record<string, unknown>;
     case 'cursor':
-      return { cursor: controller.getCursorState() };
+      return { cursor: controller.getCursorState(), ...controller.getMode() };
     default:
       throw new Error(`Unknown browser action: ${action}`);
   }
@@ -357,6 +407,8 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
   const userDataDir =
     typeof flags.profile === 'string' ? flags.profile : getProfileDirPath(session);
   const speed = typeof flags.speed === 'string' ? Number(flags.speed) || 1.0 : 1.0;
+  const headless = Boolean(flags.headless);
+  const mode: InputMode = flags.mode === 'fast' ? 'fast' : 'human';
 
   const splitCsv = (val: unknown): string[] | undefined =>
     typeof val === 'string' && val.trim()
@@ -384,6 +436,8 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
     width: typeof flags.width === 'string' ? Number(flags.width) : undefined,
     height: typeof flags.height === 'string' ? Number(flags.height) : undefined,
     speed,
+    headless,
+    mode,
   });
 
   const idleTimeoutMs = Number(process.env.CURSOR_BROWSER_IDLE_MS ?? 3_600_000);
@@ -431,6 +485,7 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
           session,
           connected: controller.isConnected,
           cursor: controller.getCursorState(),
+          ...controller.getMode(),
           cdpPort: launchInfo.cdpPort,
         },
       });
@@ -450,8 +505,8 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
 
         const result = await new Promise<Record<string, unknown>>((resolve, reject) => {
           queue = queue.then(
-            () => dispatchAction(controller, body.action, body.args ?? {}).then(resolve, reject),
-            () => dispatchAction(controller, body.action, body.args ?? {}).then(resolve, reject)
+            () => dispatchControllerAction(controller, body.action, body.args ?? {}).then(resolve, reject),
+            () => dispatchControllerAction(controller, body.action, body.args ?? {}).then(resolve, reject)
           );
         });
 
@@ -487,6 +542,8 @@ export async function startDaemonProcess(argv: string[]): Promise<void> {
     userDataDir: launchInfo.userDataDir,
     ownedBrowser: launchInfo.ownedBrowser,
     speed,
+    headless,
+    mode,
     createdAt: new Date().toISOString(),
   };
 

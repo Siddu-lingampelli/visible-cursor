@@ -98,8 +98,10 @@ cursor-browser console [--clear] | errors [--clear]
 cursor-browser sessions | close
 ```
 
-### Global Launch & Security Flags
+### Global Launch, Speed Mode & Security Flags
 - `--session <name>` — Isolated Chrome session & persistent profile (default: `default`)
+- `--headless` — Launch Chrome with `--headless=new` for headless CI/background scraping
+- `--mode <human|fast>` — `human` (default, glowing Bezier cursor + typed cadence) or `fast` (instant CDP clicks, wheel, and `Input.insertText`)
 - `--speed <multiplier>` — Speed multiplier (`1.0` natural human speed, `2.0` faster, `0.6` slower)
 - `--cdp <port>` / `--auto-connect` — Attach to an already running Chrome instance
 - `--no-auto-dialog` — Keep JS `alert`/`confirm`/`prompt` dialogs open for explicit `dialog accept|dismiss`
@@ -108,20 +110,32 @@ cursor-browser sessions | close
 - `--guard-destructive` / `--confirm-actions <csv>` — Gate destructive clicks (`Delete`, `Pay`, `Checkout`, etc.) behind `confirm <id>` / `deny <id>`
 - `--chrome-path <path>` / `--profile <dir>` / `--width <px>` / `--height <px>` / `--json`
 
-## Autonomous Agent Loop (`run`)
+## Autonomous Agent Loop (`run`), Deterministic `replay` & Human Handoff
 
 Set any supported API key (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, or `OLLAMA_HOST`) in `.env` or your environment:
 
 ```bash
-cursor-browser run "open amazon.in, search mechanical keyboard, and open the 3rd mechanical keyboard product"
-cursor-browser run "find pricing on example.com" --vision --max-steps 20
+# 1. Autonomous run with Adaptive Vision (--vision auto is default), typed JSON Schema output, and flow recording:
+cursor-browser run "open amazon.in, search mechanical keyboard, and open the 3rd mechanical keyboard product" \
+  --vision auto \
+  --schema ./product-schema.json \
+  --save-flow ./flows/amazon-product.json
+
+# 2. Zero-LLM deterministic replay (replays recorded flow with visible human cursor or --mode fast):
+cursor-browser replay ./flows/amazon-product.json --vars "query=keychron" [--heal] [--mode fast --headless]
+
+# 3. Human-in-the-Loop (HITL) pause for logins, 2FA/MFA, or manual checks:
+cursor-browser wait-human "Sign in and approve 2FA in Chrome" [--text "Dashboard"] [--target "css:#app"]
+cursor-browser batch '[{"action":"open","args":{"url":"https://example.com"}},{"action":"read"}]'
 ```
 
-*(Default mode uses compact text snapshots only and works with text-only tool-calling models; `--vision` attaches annotated screenshots and automatically falls back to text mode if the model rejects images.)*
+- **Adaptive Vision (`--vision auto|on|off`, default `auto`):** Stays fast & DOM/AX-only on normal pages and auto-escalates to annotated screenshots ONLY on sparse AX pages or after a failed action (plus auto-falls back if the model is text-only).
+- **Zero-LLM Deterministic Replay (`replay`):** Replays recorded flows with semantic `role` + `name` ref fallback and `{{var}}` parameterization using zero LLM tokens—optionally waking an LLM to self-heal only failed steps with `--heal`.
+- **Human-in-the-Loop (`wait-human` / `browser_wait_for_human`):** Renders an interactive `"Your turn — Done — Resume Agent"` floating banner inside Chrome and resumes cleanly on click, URL change, text, or selector.
 
 ## MCP Server (`mcp`)
 
-By default, `mcp` exposes a single ultra-lean **`browser_exec`** tool (minimal schema tokens for fast LLM reasoning):
+By default (`--mcp-compact`), `mcp` exposes **5 core tools** (`browser_exec`, `browser_batch`, `browser_snapshot`, `browser_screenshot`, `browser_close`)—cutting prompt schema bloat while supporting single-round-trip `browser_batch` execution:
 
 ```json
 {
@@ -134,7 +148,7 @@ By default, `mcp` exposes a single ultra-lean **`browser_exec`** tool (minimal s
 }
 ```
 
-Pass `--full-tools` (or set `CURSOR_BROWSER_MCP_FULL=1`) if a client needs every individual `browser_*` tool registered separately.
+Pass `--mcp-single` for only `browser_exec`, or `--full-tools` (or `CURSOR_BROWSER_MCP_FULL=1`) to expose all granular `browser_*` tools including `browser_wait_for_human`.
 
 ## Development & Tests
 

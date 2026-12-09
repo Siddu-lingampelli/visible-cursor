@@ -10,6 +10,7 @@ export interface LaunchChromeOptions {
   cdpPort?: number;
   width?: number;
   height?: number;
+  headless?: boolean;
   proxy?: string;
   proxyBypass?: string;
   startUrl?: string;
@@ -184,6 +185,7 @@ export async function launchHeadedChrome(options: LaunchChromeOptions): Promise<
     `--remote-debugging-port=${cdpPort}`,
     `--user-data-dir=${options.userDataDir}`,
     `--window-size=${width},${height}`,
+    ...(options.headless ? ['--headless=new'] : []),
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-backgrounding-occluded-windows',
@@ -197,7 +199,7 @@ export async function launchHeadedChrome(options: LaunchChromeOptions): Promise<
   const child = spawn(chromePath, args, {
     stdio: 'ignore',
     detached: false,
-    windowsHide: false,
+    windowsHide: Boolean(options.headless),
   });
 
   if (!child.pid) {

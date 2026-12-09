@@ -1,7 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { HumanBrowserController } from '../browser/controller.js';
 import { DaemonClient, type EnsureDaemonOptions } from '../daemon/client.js';
-import type { SnapshotResult } from '../types.js';
+import { dispatchControllerAction } from '../daemon/server.js';
+import type {
+  RecordedFlow,
+  RecordedFlowStep,
+  SnapshotElement,
+  SnapshotResult,
+  VisionMode,
+} from '../types.js';
+import { saveRecordedFlow } from './replay.js';
+import { parseStructuredOutput, validateJsonSchema } from './schema.js';
 
 export type LlmProvider = 'openai' | 'anthropic' | 'gemini' | 'openrouter' | 'ollama';
 
@@ -9,7 +19,11 @@ export interface AgentRunOptions {
   goal: string;
   session?: string;
   maxSteps?: number;
-  vision?: boolean;
+  vision?: boolean | VisionMode;
+  visionMode?: VisionMode;
+  schema?: Record<string, unknown>;
+  saveFlowPath?: string;
+  controller?: HumanBrowserController;
   provider?: LlmProvider;
   model?: string;
   baseUrl?: string;
@@ -17,6 +31,16 @@ export interface AgentRunOptions {
   speed?: number;
   daemonOptions?: EnsureDaemonOptions;
   onStep?: (info: { step: number; tool: string; args: Record<string, unknown>; result: string }) => void;
+}
+
+export type AgentModelConfig = Pick<AgentRunOptions, 'provider' | 'model' | 'baseUrl' | 'apiKey'>;
+
+export interface AgentRunResult {
+  summary: string;
+  data?: unknown;
+  steps: number;
+  finalUrl: string;
+  flowPath?: string;
 }
 
 export interface AgentToolCall {
@@ -335,11 +359,34 @@ const TOOL_DEFINITIONS = [
     },
   },
   {
-    name: 'finish_task',
-    description: 'Call once the user goal is completed with a concise verified summary.',
+    name: 'browser_wait_for_human',
+    description:
+      'Pause automation for human login, 2FA/MFA, CAPTCHA, or manual verification, displaying a visible "Your turn — Done — Resume Agent" banner in Chrome until completed.',
     parameters: {
       type: 'object',
-      properties: { summary: { type: 'string' } },
+      properties: {
+        prompt: { type: 'string', description: 'Instruction displayed to the human in Chrome.' },
+        wait_for_text: { type: 'string', description: 'Optional page text that signals completion.' },
+        wait_for_selector: { type: 'string', description: 'Optional CSS selector that signals completion.' },
+        resume_on_url_change: { type: 'boolean', description: 'Auto-resume once the URL changes and finishes loading (default true).' },
+        timeout_ms: { type: 'number' },
+      },
+      required: ['prompt'],
+    },
+  },
+  {
+    name: 'finish_task',
+    description:
+      'Call once the user goal is completed with a concise verified summary (and data_json if an output schema is requested).',
+    parameters: {
+      type: 'object',
+      properties: {
+        summary: { type: 'string' },
+        data_json: {
+          type: 'string',
+          description: 'Optional JSON-encoded structured output matching the requested output schema.',
+        },
+      },
       required: ['summary'],
     },
   },
@@ -471,38 +518,117 @@ async function callAnthropic(
   return { text: text || undefined, toolCalls };
 }
 
+/** Resolves effective VisionMode from explicit `visionMode` or legacy `vision` boolean/string. */
+export function resolveVisionMode(options: Pick<AgentRunOptions, 'vision' | 'visionMode'>): VisionMode {
+  if (options.visionMode === 'on' || options.visionMode === 'off' || options.visionMode === 'auto') {
+    return options.visionMode;
+  }
+  if (options.vision === 'on' || options.vision === 'off' || options.vision === 'auto') {
+    return options.vision;
+  }
+  if (options.vision === true) return 'on';
+  if (options.vision === false) return 'off';
+  return 'auto';
+}
+
+function findElementHint(
+  elements: SnapshotElement[],
+  targetExpr: unknown
+): RecordedFlowStep['targetHint'] | undefined {
+  if (typeof targetExpr !== 'string' || !targetExpr.startsWith('@e')) return undefined;
+  const hit = elements.find((el) => el.ref === targetExpr);
+  if (!hit) return undefined;
+  return { ref: hit.ref, role: hit.role, name: hit.name };
+}
+
+const MUTATING_RECORDABLE_TOOLS = new Set([
+  'browser_open',
+  'browser_click',
+  'browser_type',
+  'browser_search',
+  'browser_scroll',
+  'browser_press',
+  'browser_drag',
+  'browser_select',
+  'browser_check',
+  'browser_find',
+  'browser_wait',
+  'browser_wait_for_human',
+  'browser_back',
+  'browser_tab',
+]);
+
 /** Runs an autonomous LLM loop that drives Chrome visibly step-by-step via the human cursor engine. */
 export async function runAgentTask(
   options: AgentRunOptions,
   customTransport?: AgentTransport,
-  customDecider?: (messages: unknown[]) => Promise<AgentTurnDecision>
-): Promise<{ summary: string; steps: number; finalUrl: string }> {
+  customDecider?: (
+    messages: unknown[],
+    meta?: { visionAttached: boolean; screenshotBase64?: string }
+  ) => Promise<AgentTurnDecision>
+): Promise<AgentRunResult> {
   const maxSteps = options.maxSteps ?? 35;
-  const daemon = customTransport
-    ? null
-    : new DaemonClient(options.session ?? 'default');
+  const daemon =
+    customTransport || options.controller
+      ? null
+      : new DaemonClient(options.session ?? 'default');
 
-  const transport: AgentTransport = customTransport ?? {
-    callAction: (action, args) => daemon!.call(action, args, options.daemonOptions),
-  };
+  const transport: AgentTransport =
+    customTransport ??
+    (options.controller
+      ? {
+          callAction: <T = Record<string, unknown>>(action: string, args?: Record<string, unknown>) =>
+            dispatchControllerAction(options.controller!, action, args) as Promise<T>,
+        }
+      : {
+          callAction: (action, args) => daemon!.call(action, args, options.daemonOptions),
+        });
 
   const providerCfg = customDecider ? null : resolveProviderConfig(options);
 
+  const schemaPromptSuffix = options.schema
+    ? `\n\nSTRUCTURED OUTPUT REQUIREMENT:\nBefore finishing, you MUST validate and return JSON matching this JSON Schema in finish_task.data_json (as a valid JSON string) or as raw JSON in summary:\n${JSON.stringify(options.schema, null, 2)}`
+    : '';
+
   const openAiHistory: Array<Record<string, unknown>> = [
-    { role: 'system', content: SYSTEM_PROMPT },
+    { role: 'system', content: `${SYSTEM_PROMPT}${schemaPromptSuffix}` },
   ];
   const anthropicHistory: Array<{ role: 'user' | 'assistant'; content: unknown }> = [];
 
   let finalUrl = '';
   let stepsExecuted = 0;
-  let useVision = Boolean(options.vision);
+  const visionMode = resolveVisionMode(options);
+  let visionDisabled = visionMode === 'off';
+  let lastStepFailed = false;
+  let startUrlCaptured: string | undefined;
+  const recordedSteps: RecordedFlowStep[] = [];
+
+  const persistFlowIfRequested = (): string | undefined => {
+    if (!options.saveFlowPath || recordedSteps.length === 0) return undefined;
+    const flow: RecordedFlow = {
+      version: 1,
+      goal: options.goal,
+      createdAt: new Date().toISOString(),
+      startUrl: startUrlCaptured,
+      steps: recordedSteps,
+    };
+    return saveRecordedFlow(options.saveFlowPath, flow);
+  };
 
   for (let step = 1; step <= maxSteps; step++) {
     const snap = await transport.callAction<SnapshotResult>('snapshot', { includeContext: true });
     finalUrl = snap.url;
+    if (step === 1 && snap.url && snap.url !== 'about:blank') {
+      startUrlCaptured = snap.url;
+    }
+
+    const isSparsePage = snap.elements.length < 4 && snap.url !== '' && snap.url !== 'about:blank';
+    const shouldAttachVision =
+      !visionDisabled &&
+      (visionMode === 'on' || (visionMode === 'auto' && (isSparsePage || lastStepFailed)));
 
     let screenshotBase64: string | undefined;
-    if (useVision) {
+    if (shouldAttachVision) {
       const shot = await transport.callAction<{ base64: string }>('screenshot', { annotate: true });
       screenshotBase64 = shot.base64;
     }
@@ -512,7 +638,10 @@ export async function runAgentTask(
 
     const invokeModelWithVisionFallback = async (): Promise<AgentTurnDecision> => {
       if (customDecider) {
-        return await customDecider([observationText]);
+        return await customDecider([observationText], {
+          visionAttached: Boolean(screenshotBase64),
+          screenshotBase64,
+        });
       }
       if (providerCfg!.provider === 'anthropic') {
         for (const msg of anthropicHistory) {
@@ -541,8 +670,8 @@ export async function runAgentTask(
           anthropicHistory.push({ role: 'assistant', content: assistantBlocks });
           return dec;
         } catch (err) {
-          if (useVision && /image|vision|multimodal/i.test(String(err))) {
-            useVision = false;
+          if (!visionDisabled && /image|vision|multimodal/i.test(String(err))) {
+            visionDisabled = true;
             anthropicHistory.pop();
             anthropicHistory.push({ role: 'user', content: [{ type: 'text', text: observationText }] });
             const dec = await callAnthropic(providerCfg!, anthropicHistory);
@@ -578,8 +707,8 @@ export async function runAgentTask(
           openAiHistory.map(({ _compactLabel: _c, ...rest }) => rest)
         );
       } catch (err) {
-        if (useVision && /image|vision|multimodal/i.test(String(err))) {
-          useVision = false;
+        if (!visionDisabled && /image|vision|multimodal/i.test(String(err))) {
+          visionDisabled = true;
           openAiHistory[openAiHistory.length - 1] = {
             role: 'user',
             content: observationText,
@@ -612,24 +741,88 @@ export async function runAgentTask(
     const decision = await invokeModelWithVisionFallback();
 
     if (decision.toolCalls.length === 0) {
+      if (options.schema) {
+        const parsed = parseStructuredOutput(undefined, decision.text);
+        const validation = parsed === undefined
+          ? { valid: false, errors: ['Expected JSON output matching the requested schema.'] }
+          : validateJsonSchema(parsed, options.schema);
+        if (!validation.valid && step < maxSteps) {
+          lastStepFailed = true;
+          const retryNote = `Schema validation failed: ${validation.errors.join('; ')}. Please call finish_task with valid JSON in data_json.`;
+          if (providerCfg?.provider === 'anthropic') {
+            anthropicHistory.push({ role: 'user', content: retryNote });
+          } else if (!customDecider) {
+            openAiHistory.push({ role: 'user', content: retryNote });
+          }
+          continue;
+        }
+        const flowPath = persistFlowIfRequested();
+        return {
+          summary: decision.text ?? 'Completed without additional actions.',
+          data: parsed,
+          steps: stepsExecuted,
+          finalUrl,
+          flowPath,
+        };
+      }
+      const flowPath = persistFlowIfRequested();
       return {
         summary: decision.text ?? 'Completed without additional actions.',
         steps: stepsExecuted,
         finalUrl,
+        flowPath,
       };
     }
 
     const anthropicResults: Array<Record<string, unknown>> = [];
+    let turnHadError = false;
 
     for (const tc of decision.toolCalls) {
       if (tc.name === 'finish_task') {
         const summary = String(tc.args.summary ?? 'Task completed.');
-        return { summary, steps: stepsExecuted, finalUrl };
+        if (options.schema) {
+          const parsed = parseStructuredOutput(
+            tc.args.data !== undefined ? tc.args.data : tc.args.data_json,
+            summary
+          );
+          const validation = parsed === undefined
+            ? { valid: false, errors: ['Expected valid JSON in data_json or summary matching the requested schema.'] }
+            : validateJsonSchema(parsed, options.schema);
+
+          if (!validation.valid) {
+            const errMsg = `Schema validation failed: ${validation.errors.join('; ')}. Call finish_task again with corrected data_json.`;
+            turnHadError = true;
+            if (step < maxSteps) {
+              if (providerCfg?.provider === 'anthropic') {
+                anthropicResults.push({
+                  type: 'tool_result',
+                  tool_use_id: tc.id,
+                  content: errMsg,
+                });
+              } else if (!customDecider) {
+                openAiHistory.push({
+                  role: 'tool',
+                  tool_call_id: tc.id,
+                  content: errMsg,
+                });
+              }
+              continue;
+            }
+            throw new Error(errMsg);
+          }
+
+          const flowPath = persistFlowIfRequested();
+          return { summary, data: parsed, steps: stepsExecuted, finalUrl, flowPath };
+        }
+
+        const flowPath = persistFlowIfRequested();
+        return { summary, steps: stepsExecuted, finalUrl, flowPath };
       }
 
       stepsExecuted++;
       const speedArg = options.speed ? { speed: options.speed } : {};
       let resultText = '';
+      let stepOk = true;
 
       try {
         switch (tc.name) {
@@ -811,11 +1004,52 @@ export async function runAgentTask(
             resultText = `Waited: ${res.waited}`;
             break;
           }
+          case 'browser_wait_for_human': {
+            const res = await transport.callAction<{
+              resumedBy: string;
+              elapsedMs: number;
+              url: string;
+            }>('waitForHuman', {
+              prompt: tc.args.prompt,
+              waitForText: tc.args.wait_for_text,
+              waitForSelector: tc.args.wait_for_selector,
+              resumeOnUrlChange: tc.args.resume_on_url_change !== false,
+              timeoutMs: tc.args.timeout_ms,
+            });
+            finalUrl = res.url;
+            resultText = `Human completed handoff (${res.resumedBy}) after ${Math.round(res.elapsedMs / 1000)}s -> ${res.url}`;
+            break;
+          }
           default:
             resultText = `Unsupported tool: ${tc.name}`;
+            stepOk = false;
         }
       } catch (err) {
+        stepOk = false;
+        turnHadError = true;
         resultText = `Error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+
+      if (stepOk && MUTATING_RECORDABLE_TOOLS.has(tc.name)) {
+        const mappedTool =
+          tc.name === 'browser_tab' && tc.args.action === 'switch'
+            ? 'browser_switch_tab'
+            : tc.name;
+        const mappedArgs =
+          mappedTool === 'browser_switch_tab'
+            ? { index: Number(tc.args.targetOrUrl ?? 0) }
+            : { ...tc.args };
+        if (tc.name !== 'browser_tab' || tc.args.action === 'switch') {
+          const hint =
+            findElementHint(snap.elements, tc.args.target) ??
+            findElementHint(snap.elements, tc.args.source);
+          recordedSteps.push({
+            tool: mappedTool,
+            args: mappedArgs,
+            ...(hint ? { targetHint: hint } : {}),
+            recordedUrl: snap.url,
+          });
+        }
       }
 
       options.onStep?.({ step, tool: tc.name, args: tc.args, result: resultText });
@@ -835,14 +1069,18 @@ export async function runAgentTask(
       }
     }
 
+    lastStepFailed = turnHadError;
+
     if (providerCfg?.provider === 'anthropic' && anthropicResults.length > 0) {
       anthropicHistory.push({ role: 'user', content: anthropicResults });
     }
   }
 
+  const flowPath = persistFlowIfRequested();
   return {
     summary: `Reached max steps (${maxSteps}) at ${finalUrl}`,
     steps: stepsExecuted,
     finalUrl,
+    flowPath,
   };
 }

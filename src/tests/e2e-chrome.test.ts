@@ -5,9 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { runAgentTask } from '../agent/loop.js';
+import { replayFlow, saveRecordedFlow } from '../agent/replay.js';
 import { HumanBrowserController } from '../browser/controller.js';
 import { CURSOR_HOST_ID } from '../cursor/overlay.js';
 import { DaemonClient } from '../daemon/client.js';
+import { dispatchControllerAction } from '../daemon/server.js';
 import { startDemoPageServer } from '../demo/page.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -251,14 +254,26 @@ test('MCP stdio server defaults to lean browser_exec and supports --full-tools',
     }
   };
 
-  // Default lean mode: single browser_exec tool
-  const leanTools = await inspectTools([]);
-  assert.deepEqual(leanTools, ['browser_exec']);
+  // Default compact mode: 5 core tools (browser_exec, browser_batch, browser_snapshot, browser_screenshot, browser_close)
+  const compactTools = await inspectTools([]);
+  assert.deepEqual(compactTools, [
+    'browser_exec',
+    'browser_batch',
+    'browser_snapshot',
+    'browser_screenshot',
+    'browser_close',
+  ]);
 
-  // --full-tools mode: exposes browser_exec plus granular tools
+  // --mcp-single mode: single browser_exec tool
+  const singleTools = await inspectTools(['--mcp-single']);
+  assert.deepEqual(singleTools, ['browser_exec']);
+
+  // --full-tools mode: exposes browser_exec, browser_batch, browser_wait_for_human plus granular tools
   const fullTools = await inspectTools(['--full-tools']);
   for (const expected of [
     'browser_exec',
+    'browser_batch',
+    'browser_wait_for_human',
     'browser_open',
     'browser_snapshot',
     'browser_click',
@@ -435,6 +450,107 @@ test('live Chrome verifies Shadow DOM, occlusion hit-test, semantic nth/within f
     } else {
       process.env.CURSOR_BROWSER_HOME = prevHome;
     }
+    fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+  }
+});
+
+test('live Chrome headless + fast mode runs browser_batch, waitForHuman handoff, and zero-LLM replayFlow', async () => {
+  const demo = await startDemoPageServer();
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cbh-v4-'));
+  const controller = new HumanBrowserController();
+
+  try {
+    await controller.start({
+      session: 'e2e-v4',
+      userDataDir: path.join(tempRoot, 'profile'),
+      headless: true,
+      mode: 'fast',
+      width: 1200,
+      height: 800,
+    });
+    assert.deepEqual(controller.getMode(), { mode: 'fast', headless: true });
+
+    // 1. Multi-step browser_batch in headless + fast mode
+    const batchRes = await dispatchControllerAction(controller, 'batch', {
+      steps: [
+        { action: 'open', args: { url: demo.url } },
+        { action: 'type', args: { target: 'Search input', text: 'fast batch query', clear: true } },
+        { action: 'click', args: { target: 'Confirm Action' } },
+      ],
+    });
+    assert.equal(batchRes.executed, 3);
+    const inputVal = await controller.getInfo('value', 'Search input');
+    assert.equal(inputVal, 'fast batch query');
+
+    // 2. Human-in-the-Loop (HITL) waitForHuman injects banner and auto-resumes on expected text
+    const timer = setTimeout(() => {
+      void controller.evalExpression(`(() => {
+        const banner = document.getElementById('__cbh_hitl_banner__');
+        window.__cbhSawBanner = Boolean(banner);
+        const s = document.getElementById('status');
+        if (s) s.textContent = 'hitl-complete';
+      })()`);
+    }, 350);
+
+    const handoff = await controller.waitForHuman({
+      prompt: 'Complete verification to resume',
+      waitForText: 'hitl-complete',
+      timeoutMs: 5000,
+    });
+    clearTimeout(timer);
+    assert.equal(handoff.resumedBy, 'text');
+    assert.equal(await controller.evalExpression('window.__cbhSawBanner'), true);
+    assert.equal(await controller.evalExpression(`Boolean(document.getElementById('__cbh_hitl_banner__'))`), false);
+
+    // 3. Record structured flow from agent run & replay deterministically with zero LLM calls and {{vars}}
+    const recordedFlowPath = path.join(tempRoot, 'search-flow.json');
+    let agentTurn = 0;
+    const runRes = await runAgentTask(
+      {
+        goal: 'Fill demo search input',
+        controller,
+        maxSteps: 4,
+        visionMode: 'auto',
+        saveFlowPath: recordedFlowPath,
+      },
+      undefined,
+      async () => {
+        agentTurn++;
+        if (agentTurn === 1) {
+          return {
+            toolCalls: [
+              {
+                id: 'r1',
+                name: 'browser_type',
+                args: { target: 'Search input', text: 'recorded query', clear: true },
+              },
+            ],
+          };
+        }
+        return {
+          toolCalls: [{ id: 'r2', name: 'finish_task', args: { summary: 'Typed recorded query.' } }],
+        };
+      }
+    );
+    assert.equal(runRes.flowPath, recordedFlowPath);
+
+    // Parameterize flow with {{searchText}} and replay without any LLM
+    const templateFlow = JSON.parse(fs.readFileSync(recordedFlowPath, 'utf8'));
+    templateFlow.steps[0].args.text = '{{searchText}}';
+    saveRecordedFlow(recordedFlowPath, templateFlow);
+
+    const replayRes = await replayFlow(recordedFlowPath, {
+      controller,
+      mode: 'fast',
+      vars: { searchText: 'zero-llm replay success' },
+    });
+    assert.equal(replayRes.ok, true);
+    assert.equal(replayRes.llmCalls, 0);
+    assert.equal(replayRes.healedSteps, 0);
+    assert.equal(await controller.getInfo('value', 'Search input'), 'zero-llm replay success');
+  } finally {
+    await controller.close();
+    await demo.close();
     fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
   }
 });

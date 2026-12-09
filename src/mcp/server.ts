@@ -2,12 +2,14 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { DaemonClient, type EnsureDaemonOptions } from '../daemon/client.js';
-import type { SnapshotResult, TabInfo } from '../types.js';
+import type { McpMode, SnapshotResult, TabInfo } from '../types.js';
 
 export interface McpServerConfig {
   defaultSession?: string;
   daemonOptions?: EnsureDaemonOptions;
-  /** When true (or CURSOR_BROWSER_MCP_FULL=1), registers all individual granular browser_* tools in addition to browser_exec. */
+  /** Tool exposure mode: 'compact' (default, 5 core tools including browser_batch), 'single' (browser_exec only), or 'full' (all granular tools). */
+  mcpMode?: McpMode;
+  /** When true (or CURSOR_BROWSER_MCP_FULL=1), registers all individual granular browser_* tools. */
   fullTools?: boolean;
 }
 
@@ -15,13 +17,15 @@ function textResult(text: string) {
   return { content: [{ type: 'text' as const, text }] };
 }
 
-/**
- * Starts a Model Context Protocol (MCP) stdio server exposing Chrome/Chromium
- * visible-cursor human browser automation tools.
- */
-export async function startMcpServer(config: McpServerConfig = {}): Promise<void> {
+/** Creates and configures the MCP server instance according to `mcpMode` (`compact` | `single` | `full`). */
+export function createMcpServer(config: McpServerConfig = {}): {
+  server: McpServer;
+  mode: McpMode;
+  tools: string[];
+} {
   const defaultSession = config.defaultSession ?? 'default';
   const clients = new Map<string, DaemonClient>();
+  const registeredTools: string[] = [];
 
   const getClient = (session?: string): DaemonClient => {
     const name = (session ?? defaultSession).trim() || 'default';
@@ -38,21 +42,27 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     version: '0.1.0',
   });
 
+  const register: typeof server.registerTool = ((...args: unknown[]) => {
+    registeredTools.push(String(args[0]));
+    return (server.registerTool as unknown as (...a: unknown[]) => unknown)(...args);
+  }) as unknown as typeof server.registerTool;
+
   const sessionField = z.string().optional().describe('Optional isolated browser session name');
 
-  // Primary compact single-tool dispatcher (keeps LLM tool schemas tiny & fast)
-  server.registerTool(
+  // Primary universal dispatcher (present in single, compact, and full modes)
+  register(
     'browser_exec',
     {
       title: 'Execute Visible-Cursor Chrome Action',
       description: [
-        'Drives visible Chrome/Chromium with a glowing human cursor (never headless page.click).',
+        'Drives Chrome/Chromium with a glowing human cursor (or --mode fast CDP execution).',
         'Actions & params:',
         '  open {url} | snapshot {includeContext?} | read | get {what,target?,attr?}',
         '  search {query,url?,engine?} | click {target,force?,speed?} | dblclick {target} | rightclick {target} | hover {target}',
         '  type {target,text,clear?,submit?} | drag {source,target} | select {target,values,by?} | check/uncheck {target}',
         '  find {by:"role|text|label|placeholder|testid|css",value,findAction?,nth?,within?,text?}',
         '  scroll {direction:"up|down|left|right",amount?,target?} | press {key} | wait {ms?|target?|text?|urlGlob?|idle?}',
+        '  waitForHuman {prompt?,waitForText?,waitForSelector?,resumeOnUrlChange?,timeoutMs?} | setMode {mode:"human|fast"}',
         '  upload {target,files} | download {target,savePath?} | pdf {filePath,landscape?} | clipboard {op:"read|write",text?}',
         '  screenshot {annotate?,fullPage?,filePath?} | diffSnapshot | diffUrl {url1,url2} | recordStart/recordStop',
         '  back | forward | reload | tabs | tabNew {url?} | tabSwitch/tabClose {target} | dialog {op,promptText?}',
@@ -60,12 +70,12 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
         '  networkRoute/networkUnroute/networkBlock/networkBody/network | cookies | storage | stateSave/stateLoad | console | errors | confirm/deny {id} | close',
       ].join('\n'),
       inputSchema: {
-        action: z.string().describe('Action name (e.g. open, snapshot, search, click, type, find, read, scroll, screenshot, close)'),
+        action: z.string().describe('Action name (e.g. open, snapshot, search, click, type, find, waitForHuman, close)'),
         params: z.record(z.unknown()).optional().describe('Action parameters object'),
         session: sessionField,
       },
     },
-    async ({ action, params, session }) => {
+    async ({ action, params, session }: { action: string; params?: Record<string, unknown>; session?: string }) => {
       const client = getClient(session);
       const args = params ?? {};
 
@@ -98,11 +108,129 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  const useFullTools = Boolean(config.fullTools || process.env.CURSOR_BROWSER_MCP_FULL === '1');
-  if (!useFullTools) {
-    const transport = new StdioServerTransport();
-    await server.connect(transport);
-    return;
+  const mode: McpMode =
+    config.fullTools || config.mcpMode === 'full' || process.env.CURSOR_BROWSER_MCP_FULL === '1'
+      ? 'full'
+      : config.mcpMode === 'single' || process.env.CURSOR_BROWSER_MCP_SINGLE === '1'
+        ? 'single'
+        : 'compact';
+
+  if (mode === 'single') {
+    return { server, mode, tools: registeredTools };
+  }
+
+  // Core compact tools (registered in both 'compact' default and 'full' modes)
+  register(
+    'browser_batch',
+    {
+      title: 'Execute Multi-Step Browser Batch',
+      description:
+        'Runs an ordered array of browser actions in a single daemon round-trip (e.g. open -> type -> click -> read), eliminating per-step MCP latency.',
+      inputSchema: {
+        steps: z
+          .array(
+            z.object({
+              action: z.string().describe('Daemon action name'),
+              args: z.record(z.unknown()).optional().describe('Optional action params'),
+            })
+          )
+          .min(1),
+        stopOnError: z.boolean().optional().describe('Abort batch immediately on first step failure (default true)'),
+        session: sessionField,
+      },
+    },
+    async ({
+      steps,
+      stopOnError,
+      session,
+    }: {
+      steps: Array<{ action: string; args?: Record<string, unknown> }>;
+      stopOnError?: boolean;
+      session?: string;
+    }) => {
+      const res = await getClient(session).call(
+        'batch',
+        { steps, stopOnError: stopOnError !== false },
+        config.daemonOptions
+      );
+      return textResult(JSON.stringify(res, null, 2));
+    }
+  );
+
+  register(
+    'browser_snapshot',
+    {
+      title: 'Inspect Page Interactive Elements',
+      description:
+        'Reads the active Chrome page accessibility tree and returns interactive targets (@e1, @e2, ...). Call before clicking unfamiliar pages.',
+      inputSchema: {
+        includeContext: z.boolean().optional().describe('Include headings for page structure context'),
+        session: sessionField,
+      },
+    },
+    async ({ includeContext, session }: { includeContext?: boolean; session?: string }) => {
+      const snap = await getClient(session).call<SnapshotResult>(
+        'snapshot',
+        { includeContext: Boolean(includeContext) },
+        config.daemonOptions
+      );
+      return textResult(snap.text);
+    }
+  );
+
+  register(
+    'browser_screenshot',
+    {
+      title: 'Capture Visible Chrome Screenshot',
+      description:
+        'Captures a PNG screenshot of the Chrome viewport (including the visible glowing cursor and optional @eN target annotations).',
+      inputSchema: {
+        annotate: z.boolean().optional(),
+        fullPage: z.boolean().optional(),
+        filePath: z.string().optional(),
+        session: sessionField,
+      },
+    },
+    async ({
+      annotate,
+      fullPage,
+      filePath,
+      session,
+    }: {
+      annotate?: boolean;
+      fullPage?: boolean;
+      filePath?: string;
+      session?: string;
+    }) => {
+      const res = await getClient(session).call<{ base64: string; filePath?: string }>(
+        'screenshot',
+        { annotate: Boolean(annotate), fullPage: Boolean(fullPage), filePath },
+        config.daemonOptions
+      );
+      return {
+        content: [
+          ...(res.filePath ? [{ type: 'text' as const, text: `Saved screenshot to ${res.filePath}` }] : []),
+          { type: 'image' as const, data: res.base64, mimeType: 'image/png' },
+        ],
+      };
+    }
+  );
+
+  register(
+    'browser_close',
+    {
+      title: 'Close Browser Session',
+      description: 'Closes the Chrome window and stops the background daemon for this session.',
+      inputSchema: { session: sessionField },
+    },
+    async ({ session }: { session?: string }) => {
+      const closed = await getClient(session).closeIfRunning();
+      return textResult(closed ? 'Browser session closed.' : 'No active browser session found.');
+    }
+  );
+
+  if (mode !== 'full') {
+    return { server, mode, tools: registeredTools };
   }
 
   const speedField = z
@@ -112,7 +240,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     .optional()
     .describe('Cursor & typing speed multiplier (1.0 = natural human speed)');
 
-  server.registerTool(
+  register(
     'browser_open',
     {
       title: 'Open URL in Visible Chrome',
@@ -133,28 +261,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
-    'browser_snapshot',
-    {
-      title: 'Inspect Page Interactive Elements',
-      description:
-        'Reads the active Chrome page accessibility tree and returns interactive targets (@e1, @e2, ...). Call before clicking unfamiliar pages.',
-      inputSchema: {
-        includeContext: z.boolean().optional().describe('Include headings for page structure context'),
-        session: sessionField,
-      },
-    },
-    async ({ includeContext, session }) => {
-      const snap = await getClient(session).call<SnapshotResult>(
-        'snapshot',
-        { includeContext: Boolean(includeContext) },
-        config.daemonOptions
-      );
-      return textResult(snap.text);
-    }
-  );
-
-  server.registerTool(
+  register(
     'browser_click',
     {
       title: 'Human Cursor Click',
@@ -189,7 +296,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_hover',
     {
       title: 'Human Cursor Hover',
@@ -210,7 +317,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_type',
     {
       title: 'Human Click & Type',
@@ -235,7 +342,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_search',
     {
       title: 'Human Web or Page Search',
@@ -260,7 +367,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_scroll',
     {
       title: 'Human Smooth Scroll',
@@ -283,7 +390,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_press',
     {
       title: 'Press Key or Shortcut',
@@ -300,7 +407,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_back',
     {
       title: 'Navigate Back',
@@ -317,7 +424,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_tabs',
     {
       title: 'Manage Chrome Tabs',
@@ -352,35 +459,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
-    'browser_screenshot',
-    {
-      title: 'Capture Visible Chrome Screenshot',
-      description:
-        'Captures a PNG screenshot of the Chrome viewport (including the visible glowing cursor and optional @eN target annotations).',
-      inputSchema: {
-        annotate: z.boolean().optional(),
-        fullPage: z.boolean().optional(),
-        filePath: z.string().optional(),
-        session: sessionField,
-      },
-    },
-    async ({ annotate, fullPage, filePath, session }) => {
-      const res = await getClient(session).call<{ base64: string; filePath?: string }>(
-        'screenshot',
-        { annotate: Boolean(annotate), fullPage: Boolean(fullPage), filePath },
-        config.daemonOptions
-      );
-      return {
-        content: [
-          ...(res.filePath ? [{ type: 'text' as const, text: `Saved screenshot to ${res.filePath}` }] : []),
-          { type: 'image' as const, data: res.base64, mimeType: 'image/png' },
-        ],
-      };
-    }
-  );
-
-  server.registerTool(
+  register(
     'browser_drag',
     {
       title: 'Human Cursor Drag & Drop',
@@ -402,7 +481,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_select',
     {
       title: 'Select Dropdown Option',
@@ -425,7 +504,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_check',
     {
       title: 'Check or Uncheck Toggle',
@@ -449,7 +528,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_upload',
     {
       title: 'Upload Files',
@@ -471,7 +550,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_dialog',
     {
       title: 'Handle or Inspect JS Dialog',
@@ -488,7 +567,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_get',
     {
       title: 'Extract Page or Element Data',
@@ -510,7 +589,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_state',
     {
       title: 'Save or Load Browser Auth State',
@@ -531,7 +610,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_console',
     {
       title: 'Read Console Logs & Errors',
@@ -551,7 +630,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_wait',
     {
       title: 'Wait for Time, Element, Text, URL, or Network Idle',
@@ -576,7 +655,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_find',
     {
       title: 'Find & Act by Semantic Locator',
@@ -606,7 +685,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_read',
     {
       title: 'Extract Reader-Mode Article Text',
@@ -623,7 +702,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_download',
     {
       title: 'Click & Wait for Download',
@@ -645,7 +724,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_pdf',
     {
       title: 'Export Page as PDF',
@@ -666,7 +745,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_clipboard',
     {
       title: 'Read or Write Clipboard',
@@ -687,7 +766,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_set_env',
     {
       title: 'Configure Viewport, Geo, Timezone, or Media',
@@ -720,7 +799,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_network_route',
     {
       title: 'Intercept, Mock, or Block Network Requests',
@@ -758,7 +837,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_diff',
     {
       title: 'Diff Page Snapshots',
@@ -779,7 +858,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_record',
     {
       title: 'Start or Stop Screencast Recording',
@@ -801,7 +880,7 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
+  register(
     'browser_confirm',
     {
       title: 'Confirm or Deny Gated Destructive Action',
@@ -824,19 +903,54 @@ export async function startMcpServer(config: McpServerConfig = {}): Promise<void
     }
   );
 
-  server.registerTool(
-    'browser_close',
+  register(
+    'browser_wait_for_human',
     {
-      title: 'Close Browser Session',
-      description: 'Closes the Chrome window and stops the background daemon for this session.',
-      inputSchema: { session: sessionField },
+      title: 'Pause for Human Handoff (Login / 2FA / Verification)',
+      description:
+        'Displays a prominent "Your turn — Done — Resume Agent" banner in Chrome and waits for the user to complete login/2FA/verification or URL change.',
+      inputSchema: {
+        prompt: z.string().optional().describe('Instruction shown in the Chrome banner'),
+        waitForText: z.string().optional(),
+        waitForSelector: z.string().optional(),
+        resumeOnUrlChange: z.boolean().optional(),
+        timeoutMs: z.number().optional(),
+        session: sessionField,
+      },
     },
-    async ({ session }) => {
-      const closed = await getClient(session).closeIfRunning();
-      return textResult(closed ? 'Browser session closed.' : 'No active browser session found.');
+    async ({
+      prompt,
+      waitForText,
+      waitForSelector,
+      resumeOnUrlChange,
+      timeoutMs,
+      session,
+    }: {
+      prompt?: string;
+      waitForText?: string;
+      waitForSelector?: string;
+      resumeOnUrlChange?: boolean;
+      timeoutMs?: number;
+      session?: string;
+    }) => {
+      const res = await getClient(session).call(
+        'waitForHuman',
+        { prompt, waitForText, waitForSelector, resumeOnUrlChange, timeoutMs },
+        config.daemonOptions
+      );
+      return textResult(JSON.stringify(res));
     }
   );
 
+  return { server, mode, tools: registeredTools };
+}
+
+/**
+ * Starts a Model Context Protocol (MCP) stdio server exposing Chrome/Chromium
+ * browser automation tools.
+ */
+export async function startMcpServer(config: McpServerConfig = {}): Promise<void> {
+  const { server } = createMcpServer(config);
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

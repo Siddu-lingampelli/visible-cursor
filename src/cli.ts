@@ -1,10 +1,14 @@
 #!/usr/bin/env node
 import { pathToFileURL } from 'node:url';
+import fs from 'node:fs';
+import path from 'node:path';
 import { runAgentTask, type LlmProvider } from './agent/loop.js';
+import { replayFlow } from './agent/replay.js';
+import { loadJsonSchema } from './agent/schema.js';
 import { DaemonClient, listActiveSessions, type EnsureDaemonOptions } from './daemon/client.js';
 import { startDemoPageServer } from './demo/page.js';
 import { startMcpServer } from './mcp/server.js';
-import type { SnapshotResult, TabInfo } from './types.js';
+import type { BatchStep, InputMode, McpMode, SnapshotResult, TabInfo, VisionMode } from './types.js';
 
 interface ParsedCli {
   command: string;
@@ -50,6 +54,10 @@ const VALUE_FLAGS = new Set([
   'fps',
   'scale',
   'target',
+  'mode',
+  'schema',
+  'save-flow',
+  'vars',
 ]);
 
 export function parseCli(argv: string[]): ParsedCli {
@@ -70,6 +78,15 @@ export function parseCli(argv: string[]): ParsedCli {
       }
       const key = token.slice(2);
       const next = argv[i + 1];
+      if (key === 'vision') {
+        if (next === 'auto' || next === 'on' || next === 'off' || next === 'true' || next === 'false') {
+          flags[key] = next === 'true' ? 'on' : next === 'false' ? 'off' : next;
+          i++;
+        } else {
+          flags[key] = true;
+        }
+        continue;
+      }
       if (VALUE_FLAGS.has(key) && next !== undefined && !next.startsWith('--')) {
         flags[key] = next;
         i++;
@@ -156,15 +173,24 @@ State, Network, Security & Debugging:
   network [log|route|unroute|block|body] ...
 
 Automation & Integrations:
-  run "<goal>"                  Autonomous AI agent loop driving Chrome with visible cursor
-    [--vision] [--max-steps N] [--provider openai|anthropic|gemini|openrouter|ollama] [--model ...]
+  run "<goal>"                  Autonomous AI agent loop driving Chrome
+    [--vision [auto|on|off]] [--schema <json|file>] [--save-flow <flow.json>]
+    [--max-steps N] [--provider openai|anthropic|gemini|openrouter|ollama] [--model ...]
+  replay <flow.json>            Zero-LLM deterministic replay of a saved flow
+    [--vars k=v,...] [--heal] [--mode human|fast] [--headless]
+  batch <steps-json|file>       Execute multiple browser actions in a single round-trip
+  wait-human [prompt]           Pause with a Chrome Resume banner for login/2FA/verification
+  mode <human|fast>             Switch active session between visible human motion and fast CDP
   demo                          Launch live visual demo in Chrome (works offline)
-  mcp [--full-tools]            Start MCP stdio server (lean browser_exec by default; --full-tools exposes all granular tools)
+  mcp                           Start MCP stdio server (compact 5-tool mode by default)
+    [--mcp-compact | --mcp-single | --full-tools]
   sessions                      List active browser sessions
   close                         Close Chrome & stop daemon for current session
 
 Global Options:
   --session <name>              Isolated Chrome session & profile (default: "default")
+  --headless                    Launch Chrome with --headless=new (for CI/background runs)
+  --mode <human|fast>           Input mode: human (Bezier cursor, default) or fast (instant CDP)
   --speed <mult>                Motion/typing speed multiplier (default: 1.0, range: 0.25-4.0)
   --cdp <port>                  Attach to existing Chrome remote-debugging port
   --auto-connect                Auto-discover running Chrome with CDP enabled
@@ -198,7 +224,28 @@ function getDaemonOptions(flags: Record<string, string | boolean>): EnsureDaemon
     width: typeof flags.width === 'string' ? Number(flags.width) : undefined,
     height: typeof flags.height === 'string' ? Number(flags.height) : undefined,
     speed: typeof flags.speed === 'string' ? Number(flags.speed) : undefined,
+    headless: Boolean(flags.headless),
+    mode: flags.mode === 'fast' ? 'fast' : flags.mode === 'human' ? 'human' : undefined,
   };
+}
+
+function parseTemplateVars(raw: string | boolean | undefined): Record<string, string> {
+  if (typeof raw !== 'string' || !raw.trim()) return {};
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{')) {
+    const obj = JSON.parse(trimmed) as Record<string, unknown>;
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(obj)) out[k] = String(v);
+    return out;
+  }
+  const out: Record<string, string> = {};
+  for (const part of trimmed.split(',')) {
+    const eq = part.indexOf('=');
+    if (eq > 0) {
+      out[part.slice(0, eq).trim()] = part.slice(eq + 1).trim();
+    }
+  }
+  return out;
 }
 
 function printOutput(data: unknown, asJson: boolean, humanText?: string): void {
@@ -245,9 +292,15 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   const daemon = new DaemonClient(session);
 
   if (command === 'mcp') {
+    const mcpMode: McpMode = flags['full-tools']
+      ? 'full'
+      : flags['mcp-single']
+        ? 'single'
+        : 'compact';
     await startMcpServer({
       defaultSession: session,
       daemonOptions: daemonOpts,
+      mcpMode,
       fullTools: Boolean(flags['full-tools']),
     });
     return;
@@ -283,11 +336,24 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     if (!goal) {
       throw new Error('Usage: cursor-browser run "<goal>"');
     }
+    const visionMode: VisionMode | undefined =
+      flags.vision === 'auto' || flags.vision === 'on' || flags.vision === 'off'
+        ? flags.vision
+        : flags.vision === true
+          ? 'on'
+          : undefined;
+    const schema =
+      typeof flags.schema === 'string' ? loadJsonSchema(flags.schema) : undefined;
+    const saveFlowPath =
+      typeof flags['save-flow'] === 'string' ? flags['save-flow'] : undefined;
+
     const result = await runAgentTask({
       goal,
       session,
       maxSteps: typeof flags['max-steps'] === 'string' ? Number(flags['max-steps']) : undefined,
-      vision: Boolean(flags.vision),
+      visionMode,
+      schema,
+      saveFlowPath,
       provider: typeof flags.provider === 'string' ? (flags.provider as LlmProvider) : undefined,
       model: typeof flags.model === 'string' ? flags.model : undefined,
       baseUrl: typeof flags['base-url'] === 'string' ? flags['base-url'] : undefined,
@@ -300,7 +366,97 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
         }
       },
     });
-    printOutput(result, asJson, `\nDone (${result.steps} steps): ${result.summary}\nFinal URL: ${result.finalUrl}`);
+    const textOut = [
+      `\nDone (${result.steps} steps): ${result.summary}`,
+      result.data !== undefined ? `Structured Data:\n${JSON.stringify(result.data, null, 2)}` : '',
+      result.flowPath ? `Saved Replay Flow: ${result.flowPath}` : '',
+      `Final URL: ${result.finalUrl}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    printOutput(result, asJson, textOut);
+    return;
+  }
+
+  if (command === 'replay') {
+    const flowPath = positionals[0];
+    if (!flowPath) {
+      throw new Error('Usage: cursor-browser replay <flow.json> [--vars k=v,...] [--heal]');
+    }
+    const vars = parseTemplateVars(flags.vars);
+    const mode: InputMode | undefined =
+      flags.mode === 'fast' ? 'fast' : flags.mode === 'human' ? 'human' : undefined;
+    const result = await replayFlow(flowPath, {
+      vars,
+      heal: Boolean(flags.heal),
+      speed,
+      mode,
+      headless: Boolean(flags.headless),
+      session,
+      userDataDir: typeof flags.profile === 'string' ? flags.profile : undefined,
+      chromePath: typeof flags['chrome-path'] === 'string' ? flags['chrome-path'] : undefined,
+      llm: {
+        provider: typeof flags.provider === 'string' ? (flags.provider as LlmProvider) : undefined,
+        model: typeof flags.model === 'string' ? flags.model : undefined,
+        baseUrl: typeof flags['base-url'] === 'string' ? flags['base-url'] : undefined,
+        apiKey: typeof flags['api-key'] === 'string' ? flags['api-key'] : undefined,
+      },
+      onStep: (s) => {
+        if (!asJson) {
+          console.log(`[replay ${s.index}${s.healed ? ' HEALED' : ''}] ${s.tool} -> ${s.detail}`);
+        }
+      },
+    });
+    printOutput(
+      result,
+      asJson,
+      `\nReplay complete (${result.executedSteps} steps, healed=${result.healedSteps}, llmCalls=${result.llmCalls}, ${result.totalMs}ms)\nFinal URL: ${result.finalUrl}`
+    );
+    return;
+  }
+
+  if (command === 'batch') {
+    const spec = positionals.join(' ').trim();
+    if (!spec) throw new Error('Usage: cursor-browser batch <steps-json|file.json>');
+    const raw = spec.startsWith('[')
+      ? spec
+      : fs.readFileSync(path.resolve(spec), 'utf8');
+    const steps = JSON.parse(raw) as BatchStep[];
+    const res = await daemon.call('batch', { steps, stopOnError: true }, daemonOpts);
+    printOutput(res, asJson);
+    return;
+  }
+
+  if (command === 'wait-human' || command === 'wait_for_human') {
+    const prompt = positionals.join(' ').trim() || undefined;
+    const res = await daemon.call<{
+      resumedBy: string;
+      elapsedMs: number;
+      url: string;
+      title: string;
+    }>(
+      'waitForHuman',
+      {
+        prompt,
+        waitForText: typeof flags.text === 'string' ? flags.text : undefined,
+        waitForSelector: typeof flags.target === 'string' ? flags.target : undefined,
+        resumeOnUrlChange: !Boolean(flags['no-url-change']),
+        timeoutMs: typeof flags.timeout === 'string' ? Number(flags.timeout) : undefined,
+      },
+      daemonOpts
+    );
+    printOutput(res, asJson, `Resumed by ${res.resumedBy} (${res.elapsedMs}ms) -> ${res.url}`);
+    return;
+  }
+
+  if (command === 'mode') {
+    const nextMode: InputMode = positionals[0] === 'fast' ? 'fast' : 'human';
+    const res = await daemon.call<{ mode: InputMode; headless: boolean }>(
+      'setMode',
+      { mode: nextMode },
+      daemonOpts
+    );
+    printOutput(res, asJson, `Mode set to ${res.mode} (headless=${String(res.headless)})`);
     return;
   }
 

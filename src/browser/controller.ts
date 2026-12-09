@@ -23,6 +23,9 @@ import type {
   DialogInfo,
   DownloadResult,
   ErrorEntry,
+  HumanHandoffOptions,
+  HumanHandoffResult,
+  InputMode,
   MotionOptions,
   NetworkEntry,
   NetworkRouteRule,
@@ -141,6 +144,8 @@ export interface ControllerStartOptions {
   width?: number;
   height?: number;
   speed?: number;
+  headless?: boolean;
+  mode?: InputMode;
 }
 
 /**
@@ -174,6 +179,8 @@ export class HumanBrowserController {
   private lastSnapshotText = '';
   private previousSnapshotText = '';
   private defaultSpeed = 1.0;
+  private headless = false;
+  private inputMode: InputMode = 'human';
 
   private autoDialog = true;
   private dialogs: DialogInfo[] = [];
@@ -196,6 +203,17 @@ export class HumanBrowserController {
   private activeDownloads = new Map<string, DownloadResult>();
   private clipboardBuffer = '';
 
+  /** Updates the input execution mode (`human` vs `fast`) at runtime. */
+  setMode(mode: InputMode): { mode: InputMode; headless: boolean } {
+    this.inputMode = mode === 'fast' ? 'fast' : 'human';
+    return { mode: this.inputMode, headless: this.headless };
+  }
+
+  /** Returns the current input execution mode (`human` vs `fast`) and headless flag. */
+  getMode(): { mode: InputMode; headless: boolean } {
+    return { mode: this.inputMode, headless: this.headless };
+  }
+
   async start(options: ControllerStartOptions): Promise<{
     cdpPort: number;
     chromePid: number | null;
@@ -204,6 +222,8 @@ export class HumanBrowserController {
     ownedBrowser: boolean;
   }> {
     this.defaultSpeed = Math.max(0.25, Math.min(4.0, options.speed ?? 1.0));
+    this.headless = Boolean(options.headless);
+    this.inputMode = options.mode === 'fast' ? 'fast' : 'human';
     this.autoDialog = options.autoDialog !== false;
     this.securityPolicy = options.securityPolicy ?? {};
     this.userDataDir = options.userDataDir;
@@ -223,6 +243,7 @@ export class HumanBrowserController {
         proxyBypass: options.proxyBypass,
         width: options.width,
         height: options.height,
+        headless: this.headless,
       });
       this.chromeProcess = launched.process;
       this.cdpPort = launched.cdpPort;
@@ -605,11 +626,13 @@ export class HumanBrowserController {
         cdp.send('Accessibility.enable', {}, sessionId),
         cdp.send('Network.enable', {}, sessionId),
       ]);
-      await cdp.send(
-        'Page.addScriptToEvaluateOnNewDocument',
-        { source: buildCursorOverlayScript(this.cursor) },
-        sessionId
-      );
+      if (!(this.headless && this.inputMode === 'fast')) {
+        await cdp.send(
+          'Page.addScriptToEvaluateOnNewDocument',
+          { source: buildCursorOverlayScript(this.cursor) },
+          sessionId
+        );
+      }
       await this.networkInterceptor.attachSession(cdp, sessionId);
       await this.injectOrSyncOverlay(sessionId);
     } catch {
@@ -635,6 +658,7 @@ export class HumanBrowserController {
   }
 
   private async injectOrSyncOverlay(sessionId: string): Promise<void> {
+    if (this.headless && this.inputMode === 'fast') return;
     const cdp = this.requireCdp();
     try {
       await cdp.send(
@@ -649,6 +673,7 @@ export class HumanBrowserController {
 
   private async syncOverlayState(sessionId: string, partial: Partial<CursorState>): Promise<void> {
     Object.assign(this.cursor, partial);
+    if (this.headless && this.inputMode === 'fast') return;
     const cdp = this.requireCdp();
     try {
       await cdp.send(
@@ -801,6 +826,30 @@ export class HumanBrowserController {
     const cdp = this.requireCdp();
     const viewport = await this.getViewportSize(target.sessionId);
     const speed = options.speed ?? this.defaultSpeed;
+
+    if (this.inputMode === 'fast') {
+      const clamped: Point = {
+        x: Math.round(Math.max(1, Math.min(viewport.width - 1, x)) * 10) / 10,
+        y: Math.round(Math.max(1, Math.min(viewport.height - 1, y)) * 10) / 10,
+      };
+      await cdp.send(
+        'Input.dispatchMouseEvent',
+        {
+          type: 'mouseMoved',
+          x: clamped.x,
+          y: clamped.y,
+          pointerType: 'mouse',
+        },
+        target.sessionId
+      );
+      this.cursor.x = clamped.x;
+      this.cursor.y = clamped.y;
+      await this.syncOverlayState(target.sessionId, {
+        mode: 'idle',
+        ...(options.label !== undefined ? { label: options.label } : {}),
+      });
+      return clamped;
+    }
 
     await this.syncOverlayState(target.sessionId, {
       mode: 'moving',
@@ -1200,6 +1249,21 @@ export class HumanBrowserController {
     speed: number
   ): Promise<void> {
     const cdp = this.requireCdp();
+    if (this.inputMode === 'fast') {
+      await cdp.send(
+        'Input.dispatchMouseEvent',
+        {
+          type: 'mouseWheel',
+          x: this.cursor.x,
+          y: this.cursor.y,
+          deltaX,
+          deltaY,
+        },
+        sessionId
+      );
+      return;
+    }
+
     const steps = generateHumanScrollSteps(deltaY, deltaX, speed);
     await this.syncOverlayState(sessionId, { mode: 'scrolling', label: 'Scrolling...' });
 
@@ -1453,7 +1517,9 @@ export class HumanBrowserController {
       });
     }
 
-    await sleep(Math.max(25, Math.round((45 + prng() * 55) / speed)));
+    if (this.inputMode !== 'fast') {
+      await sleep(Math.max(25, Math.round((45 + prng() * 55) / speed)));
+    }
 
     const knownTargetIds = new Set(this.targets.keys());
 
@@ -1471,11 +1537,13 @@ export class HumanBrowserController {
         },
         target.sessionId
       );
-      await this.syncOverlayState(target.sessionId, {
-        mode: 'clicking',
-        label: options.label ?? '',
-      });
-      await sleep(Math.max(30, Math.round((45 + prng() * 45) / speed)));
+      if (this.inputMode !== 'fast') {
+        await this.syncOverlayState(target.sessionId, {
+          mode: 'clicking',
+          label: options.label ?? '',
+        });
+        await sleep(Math.max(30, Math.round((45 + prng() * 45) / speed)));
+      }
 
       await cdp.send(
         'Input.dispatchMouseEvent',
@@ -1491,12 +1559,12 @@ export class HumanBrowserController {
         target.sessionId
       );
 
-      if (c < clickCount) {
+      if (c < clickCount && this.inputMode !== 'fast') {
         await sleep(Math.max(35, Math.round((55 + prng() * 35) / speed)));
       }
     }
 
-    await sleep(320);
+    await sleep(this.inputMode === 'fast' ? 25 : 320);
     await this.refreshTargets();
     for (const [tid, rec] of this.targets.entries()) {
       if (!knownTargetIds.has(tid)) {
@@ -1545,7 +1613,9 @@ export class HumanBrowserController {
       label: 'Drag start',
     });
 
-    await sleep(Math.max(30, Math.round(70 / speed)));
+    if (this.inputMode !== 'fast') {
+      await sleep(Math.max(30, Math.round(70 / speed)));
+    }
     await cdp.send(
       'Input.dispatchMouseEvent',
       {
@@ -1560,9 +1630,43 @@ export class HumanBrowserController {
       target.sessionId
     );
     await this.syncOverlayState(target.sessionId, { mode: 'dragging', label: 'Dragging...' });
-    await sleep(Math.max(40, Math.round(90 / speed)));
+    if (this.inputMode !== 'fast') {
+      await sleep(Math.max(40, Math.round(90 / speed)));
+    }
 
     const dst = await resolvePoint(targetExpr);
+    if (this.inputMode === 'fast') {
+      await cdp.send(
+        'Input.dispatchMouseEvent',
+        {
+          type: 'mouseMoved',
+          x: dst.pt.x,
+          y: dst.pt.y,
+          button: 'left',
+          buttons: 1,
+          pointerType: 'mouse',
+        },
+        target.sessionId
+      );
+      this.cursor.x = dst.pt.x;
+      this.cursor.y = dst.pt.y;
+      await cdp.send(
+        'Input.dispatchMouseEvent',
+        {
+          type: 'mouseReleased',
+          x: dst.pt.x,
+          y: dst.pt.y,
+          button: 'left',
+          buttons: 0,
+          clickCount: 1,
+          pointerType: 'mouse',
+        },
+        target.sessionId
+      );
+      await this.syncOverlayState(target.sessionId, { mode: 'idle', label: '' });
+      return { from: startPt, to: dst.pt };
+    }
+
     const viewport = await this.getViewportSize(target.sessionId);
     const pathPlan = generateHumanPath(startPt, dst.pt, {
       speed,
@@ -1661,6 +1765,24 @@ export class HumanBrowserController {
 
     const active = this.ensureActiveTarget();
     const cdp = this.requireCdp();
+
+    if (this.inputMode === 'fast') {
+      if (options.clear) {
+        await pressHumanKey(cdp, active.sessionId, 'Control+a', 4.0);
+        await pressHumanKey(cdp, active.sessionId, 'Backspace', 4.0);
+      }
+      await cdp.send('Input.insertText', { text }, active.sessionId);
+      if (options.submit) {
+        await pressHumanKey(cdp, active.sessionId, 'Enter', 4.0);
+        await sleep(60);
+        await this.waitForPageSettle(active.sessionId, 8000);
+        await this.injectOrSyncOverlay(active.sessionId);
+      }
+      const meta = await this.getPageMeta(active.sessionId);
+      active.url = meta.url;
+      active.title = meta.title;
+      return { typed: text, target: clickRes.clicked, url: meta.url };
+    }
 
     await this.syncOverlayState(active.sessionId, { mode: 'typing', label: 'Typing...' });
     await sleep(Math.max(40, Math.round(90 / speed)));
@@ -2958,6 +3080,232 @@ export class HumanBrowserController {
       throw new Error(res.exceptionDetails.text ?? 'Evaluation error');
     }
     return res.result?.value ?? res.result?.description;
+  }
+
+  /**
+   * Pauses automation for human intervention (login, 2FA/MFA, verification, manual review)
+   * while displaying an interactive banner in the browser tab. Resumes automatically when the user
+   * clicks "Done — Resume Agent" or when the URL / text / selector condition succeeds.
+   */
+  async waitForHuman(options: HumanHandoffOptions = {}): Promise<HumanHandoffResult> {
+    const target = this.ensureActiveTarget();
+    await this.ensureSessionReady(target.sessionId);
+    const cdp = this.requireCdp();
+    const startedAt = Date.now();
+    const timeoutMs = Math.max(1000, Math.min(900_000, options.timeoutMs ?? 300_000));
+    const promptText =
+      options.prompt?.trim() || 'Complete the action in Chrome, then click "Done — Resume Agent".';
+    const initialMeta = await this.getPageMeta(target.sessionId);
+    const resumeOnUrlChange = options.resumeOnUrlChange !== false;
+
+    const injectBanner = async () => {
+      await cdp
+        .send(
+          'Runtime.evaluate',
+          {
+            expression: `(() => {
+              const id = '__cbh_hitl_banner__';
+              if (document.getElementById(id)) return;
+              if (typeof window.__cbhHitlDone !== 'boolean') {
+                window.__cbhHitlDone = false;
+              }
+              const host = document.createElement('div');
+              host.id = id;
+              host.setAttribute('aria-hidden', 'true');
+              host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
+              const shadow = host.attachShadow({ mode: 'closed' });
+              const style = document.createElement('style');
+              style.textContent = \`
+                .bar {
+                  position: fixed;
+                  top: 16px;
+                  left: 50%;
+                  transform: translateX(-50%);
+                  display: flex;
+                  align-items: center;
+                  gap: 14px;
+                  max-width: min(720px, calc(100vw - 32px));
+                  padding: 12px 16px;
+                  border-radius: 999px;
+                  background: rgba(15, 23, 42, 0.94);
+                  color: #f8fafc;
+                  border: 1.5px solid rgba(56, 189, 248, 0.72);
+                  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.42), 0 0 22px rgba(56, 189, 248, 0.25);
+                  font: 500 13px/1.35 system-ui, -apple-system, Segoe UI, sans-serif;
+                  pointer-events: none;
+                }
+                .dot {
+                  width: 10px;
+                  height: 10px;
+                  border-radius: 999px;
+                  background: #f59e0b;
+                  box-shadow: 0 0 10px #f59e0b;
+                  flex: none;
+                  animation: pulse 1.2s ease-in-out infinite;
+                }
+                @keyframes pulse {
+                  0%, 100% { opacity: 1; transform: scale(1); }
+                  50% { opacity: 0.45; transform: scale(0.8); }
+                }
+                .msg { flex: 1; min-width: 0; }
+                .tag {
+                  font-size: 11px;
+                  font-weight: 700;
+                  text-transform: uppercase;
+                  letter-spacing: 0.06em;
+                  color: #fbbf24;
+                  margin-right: 8px;
+                }
+                button {
+                  pointer-events: auto;
+                  cursor: pointer;
+                  border: 0;
+                  border-radius: 999px;
+                  padding: 7px 14px;
+                  background: linear-gradient(135deg, #06b6d4, #2563eb);
+                  color: #ffffff;
+                  font: 600 12px/1 system-ui, -apple-system, Segoe UI, sans-serif;
+                  white-space: nowrap;
+                  box-shadow: 0 2px 10px rgba(37, 99, 235, 0.4);
+                }
+                button:hover { filter: brightness(1.1); }
+              \`;
+              const bar = document.createElement('div');
+              bar.className = 'bar';
+              const dot = document.createElement('span');
+              dot.className = 'dot';
+              const msg = document.createElement('div');
+              msg.className = 'msg';
+              const tag = document.createElement('span');
+              tag.className = 'tag';
+              tag.textContent = 'Your turn';
+              const txt = document.createElement('span');
+              txt.textContent = ${JSON.stringify(promptText)};
+              msg.appendChild(tag);
+              msg.appendChild(txt);
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.id = '__cbh_hitl_btn__';
+              btn.textContent = 'Done — Resume Agent';
+              btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                window.__cbhHitlDone = true;
+                btn.textContent = 'Resuming...';
+                btn.disabled = true;
+              });
+              bar.appendChild(dot);
+              bar.appendChild(msg);
+              bar.appendChild(btn);
+              shadow.appendChild(style);
+              shadow.appendChild(bar);
+              (document.documentElement || document.body).appendChild(host);
+            })()`,
+          },
+          target.sessionId
+        )
+        .catch(() => {});
+    };
+
+    const removeBanner = async () => {
+      await cdp
+        .send(
+          'Runtime.evaluate',
+          {
+            expression: `(() => {
+              delete window.__cbhHitlDone;
+              const el = document.getElementById('__cbh_hitl_banner__');
+              if (el) el.remove();
+            })()`,
+          },
+          target.sessionId
+        )
+        .catch(() => {});
+    };
+
+    await this.syncOverlayState(target.sessionId, {
+      mode: 'idle',
+      label: 'Waiting for human...',
+    });
+    await injectBanner();
+
+    try {
+      const deadline = startedAt + timeoutMs;
+      while (Date.now() < deadline) {
+        await sleep(250);
+        await injectBanner();
+
+        const checkRes = await cdp
+          .send<{
+            result?: {
+              value?: {
+                done?: boolean;
+                url?: string;
+                readyState?: string;
+                hasText?: boolean;
+                hasSelector?: boolean;
+              };
+            };
+          }>(
+            'Runtime.evaluate',
+            {
+              expression: `(() => {
+                const bodyText = document.body ? (document.body.innerText || '') : '';
+                const wantText = ${JSON.stringify(options.waitForText ?? '')};
+                const wantSel = ${JSON.stringify(options.waitForSelector ?? '')};
+                return {
+                  done: window.__cbhHitlDone === true,
+                  url: location.href,
+                  readyState: document.readyState,
+                  hasText: Boolean(wantText) && bodyText.toLowerCase().includes(wantText.toLowerCase()),
+                  hasSelector: Boolean(wantSel) && Boolean(document.querySelector(wantSel)),
+                };
+              })()`,
+              returnByValue: true,
+            },
+            target.sessionId
+          )
+          .catch(() => ({ result: { value: undefined } }));
+
+        const state = checkRes.result?.value;
+        if (!state) continue;
+
+        let resumedBy: HumanHandoffResult['resumedBy'] | null = null;
+        if (state.done) {
+          resumedBy = 'button';
+        } else if (options.waitForText && state.hasText) {
+          resumedBy = 'text';
+        } else if (options.waitForSelector && state.hasSelector) {
+          resumedBy = 'selector';
+        } else if (
+          resumeOnUrlChange &&
+          state.url &&
+          state.url !== initialMeta.url &&
+          state.readyState === 'complete'
+        ) {
+          resumedBy = 'url_change';
+        }
+
+        if (resumedBy) {
+          await this.waitForPageSettle(target.sessionId, 3000);
+          const meta = await this.getPageMeta(target.sessionId);
+          target.url = meta.url;
+          target.title = meta.title;
+          return {
+            resumedBy,
+            elapsedMs: Date.now() - startedAt,
+            url: meta.url,
+            title: meta.title,
+          };
+        }
+      }
+
+      throw new Error(
+        `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for human action (${promptText}).`
+      );
+    } finally {
+      await removeBanner();
+      await this.syncOverlayState(target.sessionId, { mode: 'idle', label: '' });
+    }
   }
 
   /** Closes the CDP socket and terminates the owned Chrome process cleanly. */

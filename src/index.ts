@@ -47,6 +47,31 @@ export {
 } from './cursor/motion.js';
 export { buildCursorOverlayScript, CURSOR_HOST_ID } from './cursor/overlay.js';
 export { DaemonClient, listActiveSessions, type EnsureDaemonOptions } from './daemon/client.js';
-export { startMcpServer, type McpServerConfig } from './mcp/server.js';
-export { runAgentTask, resolveProviderConfig, type AgentRunOptions } from './agent/loop.js';
+export { dispatchControllerAction } from './daemon/server.js';
+export { createMcpServer, startMcpServer, type McpServerConfig } from './mcp/server.js';
+export {
+  runAgentTask,
+  resolveProviderConfig,
+  resolveVisionMode,
+  type AgentModelConfig,
+  type AgentRunOptions,
+  type AgentRunResult,
+} from './agent/loop.js';
+export {
+  replayFlow,
+  loadRecordedFlow,
+  saveRecordedFlow,
+  substituteTemplateVars,
+  pickReplayTarget,
+  executeFlowStep,
+  type ReplayOptions,
+  type ReplayResult,
+  type ReplayStepOutcome,
+} from './agent/replay.js';
+export {
+  validateJsonSchema,
+  loadJsonSchema,
+  parseStructuredOutput,
+  type JsonSchemaValidationResult,
+} from './agent/schema.js';
 export * from './types.js';

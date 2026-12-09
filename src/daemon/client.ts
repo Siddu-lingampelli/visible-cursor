@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { DaemonResponse, SessionMetadata } from '../types.js';
+import type { DaemonResponse, InputMode, SessionMetadata } from '../types.js';
 import { getSessionFilePath, getSessionsDir, sanitizeSessionName } from './paths.js';
 
 export interface EnsureDaemonOptions {
@@ -21,6 +21,8 @@ export interface EnsureDaemonOptions {
   width?: number;
   height?: number;
   speed?: number;
+  headless?: boolean;
+  mode?: InputMode;
 }
 
 function readMetadata(session: string): SessionMetadata | null {
@@ -119,6 +121,8 @@ export class DaemonClient {
     if (options.width) args.push('--width', String(options.width));
     if (options.height) args.push('--height', String(options.height));
     if (options.speed) args.push('--speed', String(options.speed));
+    if (options.headless) args.push('--headless');
+    if (options.mode) args.push('--mode', options.mode);
 
     const child = spawn(process.execPath, args, {
       detached: true,
